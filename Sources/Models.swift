@@ -249,12 +249,18 @@ struct LegacyConfiguration: Decodable {
 
 enum PortChecker {
     static func isAvailable(_ port: Int) -> Bool {
-        guard (1...65535).contains(port) else { return false }
+        bindError(port) == 0
+    }
+
+    private static func bindError(_ port: Int) -> Int32 {
+        guard (1...65535).contains(port) else { return EINVAL }
         let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
+        guard fd >= 0 else { return errno }
         defer { close(fd) }
         var yes: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout.size(ofValue: yes)))
+        guard setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout.size(ofValue: yes))) == 0 else {
+            return errno
+        }
         var address = sockaddr_in()
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         address.sin_family = sa_family_t(AF_INET)
@@ -262,8 +268,95 @@ enum PortChecker {
         address.sin_addr.s_addr = inet_addr("127.0.0.1")
         return withUnsafePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 ? 0 : errno
             }
+        }
+    }
+
+    private static func listeners(on port: Int) throws -> Set<pid_t> {
+        let task = Process()
+        let output = Pipe()
+        task.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+        task.arguments = ["-nP", "-a", "-iTCP:\(port)", "-sTCP:LISTEN", "-Fpn"]
+        task.standardOutput = output
+        task.standardError = FileHandle.nullDevice
+        try task.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        guard task.terminationStatus == 0 || task.terminationStatus == 1 else {
+            throw BackendError.invalid("无法查询端口 \(port) 的监听进程")
+        }
+        var matches = Set<pid_t>()
+        var pid: pid_t?
+        for field in String(decoding: data, as: UTF8.self).split(separator: "\n") {
+            if field.first == "p" {
+                pid = pid_t(field.dropFirst())
+            } else if field == "n127.0.0.1:\(port)", let pid {
+                matches.insert(pid)
+            }
+        }
+        return matches
+    }
+
+    private static func auditToken(for pid: pid_t) -> audit_token_t? {
+        var name: mach_port_t = 0
+        guard task_name_for_pid(mach_task_self_, pid, &name) == KERN_SUCCESS else { return nil }
+        defer { mach_port_deallocate(mach_task_self_, name) }
+        var token = audit_token_t()
+        let capacity = MemoryLayout<audit_token_t>.size / MemoryLayout<integer_t>.size
+        var count = mach_msg_type_number_t(capacity)
+        let status = withUnsafeMutablePointer(to: &token) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+                task_info(name, task_flavor_t(TASK_AUDIT_TOKEN), $0, &count)
+            }
+        }
+        guard status == KERN_SUCCESS, count == mach_msg_type_number_t(capacity) else { return nil }
+        return token
+    }
+
+    static func claim(_ port: Int, ownerPID: pid_t, guardianPID: pid_t) throws {
+        guard (1024...65535).contains(port) else { throw BackendError.invalid("本地端口无效") }
+        func available() throws -> Bool {
+            guard ownerPID > 1, guardianPID > 1, getppid() == guardianPID, kill(ownerPID, 0) == 0 else {
+                throw BackendError.invalid("端口接管已取消")
+            }
+            let error = bindError(port)
+            guard error == 0 || error == EADDRINUSE else {
+                throw BackendError.invalid("无法绑定端口 \(port)：\(String(cString: strerror(error)))")
+            }
+            return error == 0
+        }
+
+        if try available() { return }
+        var targets = [pid_t: audit_token_t]()
+        for pid in try listeners(on: port) {
+            guard pid > 1, pid != ownerPID, pid != guardianPID, pid != getpid(),
+                  let token = auditToken(for: pid) else { continue }
+            targets[pid] = token
+        }
+        for signal in [SIGTERM, SIGKILL] {
+            if try available() { return }
+            let current = try listeners(on: port)
+            let remaining = targets.filter { current.contains($0.key) }
+            guard !remaining.isEmpty else { break }
+            for (pid, identity) in remaining {
+                if try available() { return }
+                var token = identity
+                let result = proc_signal_with_audittoken(&token, signal)
+                if result != 0 && result != ESRCH {
+                    throw BackendError.invalid("无法终止占用端口 \(port) 的进程 PID \(pid)：\(String(cString: strerror(result)))")
+                }
+                if result == 0 {
+                    FileHandle.standardError.write(Data("接管端口 \(port)：向监听进程 PID \(pid) 发送信号 \(signal)\n".utf8))
+                }
+            }
+            for _ in 0..<10 {
+                if try available() { return }
+                usleep(100_000)
+            }
+        }
+        if try !available() {
+            throw BackendError.invalid("端口 \(port) 仍被占用，未能确认或无权终止监听进程")
         }
     }
 

@@ -2,13 +2,11 @@ import Foundation
 import Darwin
 
 enum TunnelError: LocalizedError {
-    case portInUse(Int)
     case guardianMissing
     case failedToStart(String)
 
     var errorDescription: String? {
         switch self {
-        case .portInUse(let port): return "本地端口 \(port) 已被占用"
         case .guardianMissing: return "找不到 guardian.sh，应用包不完整"
         case .failedToStart(let message): return "SSH 启动失败：\(message)"
         }
@@ -22,6 +20,8 @@ final class TunnelController {
 
     private var process: Process?
     private var pipe: Pipe?
+    private var readyPipe: Pipe?
+    private(set) var isForwarding = false
     private var generation = 0
     private let stopLock = NSLock()
     private var stopNotified = false
@@ -43,9 +43,6 @@ final class TunnelController {
         guard !backend.sshTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw TunnelError.failedToStart("SSH 目标为空")
         }
-        guard PortChecker.isAvailable(localPort) else {
-            throw TunnelError.portInUse(localPort)
-        }
         guard FileManager.default.isExecutableFile(atPath: guardianPath) else {
             throw TunnelError.guardianMissing
         }
@@ -59,12 +56,21 @@ final class TunnelController {
         let output = Pipe()
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/bin/sh")
-        child.arguments = [
-            guardianPath, String(ownerPID), "/usr/bin/ssh", "-NT",
+        var arguments = [guardianPath, String(ownerPID)]
+        if !PortChecker.isAvailable(localPort) {
+            guard let executable = Bundle.main.executableURL else {
+                throw TunnelError.failedToStart("找不到 FreeAPI 端口接管程序")
+            }
+            arguments += ["--claim-port", String(localPort), executable.path]
+        }
+        child.arguments = arguments + [
+            "/usr/bin/ssh", "-NT",
             "-o", "RemoteCommand=none",
             "-o", "RequestTTY=no",
             "-o", "BatchMode=yes",
             "-o", "ExitOnForwardFailure=yes",
+            "-o", "PermitLocalCommand=yes",
+            "-o", "LocalCommand=printf 1",
             "-o", "ServerAliveInterval=10",
             "-o", "ServerAliveCountMax=9",
             "-o", "ConnectTimeout=10",
@@ -78,8 +84,20 @@ final class TunnelController {
             backend.sshTarget
         ]
         child.standardInput = FileHandle.nullDevice
-        child.standardOutput = output
+        let ready = Pipe()
+        child.standardOutput = ready
         child.standardError = output
+
+        // LocalCommand runs after SSH has set up the local forwarding socket.
+        ready.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            handle.readabilityHandler = nil
+            guard data.first == 0x31 else { return }
+            DispatchQueue.main.async {
+                guard let self, self.generation == token else { return }
+                self.isForwarding = true
+            }
+        }
 
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
@@ -91,6 +109,9 @@ final class TunnelController {
             let status = process.terminationStatus
             DispatchQueue.main.async {
                 guard let self, self.generation == token else { return }
+                self.isForwarding = false
+                self.readyPipe?.fileHandleForReading.readabilityHandler = nil
+                self.readyPipe = nil
                 self.pipe?.fileHandleForReading.readabilityHandler = nil
                 self.process = nil
                 self.pipe = nil
@@ -101,15 +122,20 @@ final class TunnelController {
         do {
             try child.run()
         } catch {
+            ready.fileHandleForReading.readabilityHandler = nil
             output.fileHandleForReading.readabilityHandler = nil
             throw TunnelError.failedToStart(error.localizedDescription)
         }
         process = child
         pipe = output
+        readyPipe = ready
     }
 
     func stop(completion: (() -> Void)? = nil) {
         generation += 1
+        isForwarding = false
+        readyPipe?.fileHandleForReading.readabilityHandler = nil
+        readyPipe = nil
         pipe?.fileHandleForReading.readabilityHandler = nil
         guard let child = process else {
             notifyStopped(completion)

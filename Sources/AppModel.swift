@@ -844,6 +844,11 @@ final class AppModel: ObservableObject {
             return
         }
 
+        if tunnels.values.contains(where: { $0.backend.localPort == validated.localPort && $0.isRunning }) {
+            mutateRuntime(id) { $0.errorMessage = "该端口正在用于另一个 FreeAPI 隧道" }
+            scheduleRetry(id)
+            return
+        }
         let controller = TunnelController(
             backend: validated,
             ownerPID: ProcessInfo.processInfo.processIdentifier,
@@ -999,7 +1004,7 @@ final class AppModel: ObservableObject {
     private func check(_ backend: Backend, manual: Bool) {
         guard !isShuttingDown else { return }
         if backend.transport == .ssh {
-            guard let tunnel = tunnels[backend.id], tunnel.isRunning,
+            guard let tunnel = tunnels[backend.id], tunnel.isRunning, tunnel.isForwarding,
                   tunnel.backend.localPort == backend.localPort else {
                 if manual { showToast("SSH 隧道尚未连接") }
                 return

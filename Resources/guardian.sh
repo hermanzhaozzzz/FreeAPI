@@ -3,6 +3,17 @@
 # If the GUI is force-quit, remove its SSH child as well.
 owner=$1
 shift
+if [ "$1" = "--claim-port" ]; then
+    port=$2
+    helper=$3
+    shift 3
+    "$helper" --claim-port "$port" "$owner" "$$" &
+    claimer=$!
+    trap 'kill "$claimer" 2>/dev/null || :; wait "$claimer" 2>/dev/null || :; exit 0' TERM INT HUP
+    wait "$claimer" || exit $?
+    trap - TERM INT HUP
+fi
+kill -0 "$owner" 2>/dev/null || exit 1
 "$@" &
 ssh_pid=$!
 guardian=$$

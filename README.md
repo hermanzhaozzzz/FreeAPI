@@ -89,7 +89,7 @@ chmod 600 "$HOME/Library/Mobile Documents/com~apple~CloudDocs/FreeAPI/config.jso
 
 - `transport`：`ssh` 或 `direct`。
 - `host` / `port`：**跳板机或本机能访问**的 API 主机和端口，不填 `http://` 或路径。
-- `localPort` 是 SSH 后端在 `127.0.0.1` 上监听的端口，范围为 1024–65535。新建服务时自动分配。若其他进程占用已配置的端口，FreeAPI 会在该端口重试，客户端可继续使用原地址。
+- `localPort` 是 SSH 后端在 `127.0.0.1` 上监听的端口，范围为 1024–65535。新建服务时自动分配。启动或重连时，FreeAPI 默认自动接管已配置的端口。若其他进程正在监听该地址，FreeAPI 会要求它退出，约一秒后仍占用就强制终止，该进程的连接会中断。macOS 权限不足或端口正由另一个 FreeAPI 隧道使用时，FreeAPI 会在原端口重试。
 - `apiPath`：API 路径，例如 `/v1`；不带结尾斜杠，也可为空字符串。
 - `sshTarget`：SSH 的 `user@host` 或 `~/.ssh/config` 中的 Host 别名。端口、密钥和 ProxyJump 可放在 SSH 配置里。
 - 直连后端使用 `scheme`（`http` 或 `https`），SSH 后端的本机入口固定为 `http://127.0.0.1:<localPort>`。
