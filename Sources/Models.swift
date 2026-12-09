@@ -86,7 +86,7 @@ struct Backend: Codable, Identifiable, Equatable {
 
     var sshCommand: String {
         "ssh -NT -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=10"
-            + " -o StrictHostKeyChecking=yes -L \(forwardingArgument) \(sshTarget)"
+            + " -o ServerAliveCountMax=9 -o StrictHostKeyChecking=yes -L \(forwardingArgument) \(sshTarget)"
     }
 
     func validated() throws -> Backend {

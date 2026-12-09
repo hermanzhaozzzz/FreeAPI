@@ -584,7 +584,6 @@ final class AppModel: ObservableObject {
             showToast(error.localizedDescription)
             return
         }
-        testingIDs.insert(id)
         check(backend, manual: true)
     }
 
@@ -845,11 +844,8 @@ final class AppModel: ObservableObject {
             return
         }
 
-        guard let port = ensureLocalPort(for: id),
-              var latest = configuration.backend(id: id) else { return }
-        latest.localPort = port
         let controller = TunnelController(
-            backend: latest,
+            backend: validated,
             ownerPID: ProcessInfo.processInfo.processIdentifier,
             guardianPath: guardianPath
         )
@@ -922,6 +918,9 @@ final class AppModel: ObservableObject {
               let backend = configuration.backend(id: id),
               backend.enabled else { return }
         tunnels[id] = nil
+        checkTokens[id] = nil
+        checks.removeValue(forKey: id)?.cancel()
+        testingIDs.remove(id)
         mutateRuntime(id) { runtime in
             runtime.state = .error
             runtime.errorMessage = "SSH 退出 \(status)"
@@ -955,23 +954,6 @@ final class AppModel: ObservableObject {
     private func cancelRetry(_ id: UUID) {
         retryTasks[id]?.cancel()
         retryTasks[id] = nil
-    }
-
-    private func ensureLocalPort(for id: UUID) -> Int? {
-        guard let index = configuration.index(id: id) else { return nil }
-        var backend = configuration.backends[index]
-        guard backend.transport == .ssh else { return backend.localPort }
-        let used = Set(configuration.backends.filter { $0.id != id }.compactMap(\.localPort))
-        if let port = backend.localPort, (1024...65535).contains(port),
-           !used.contains(port), PortChecker.isAvailable(port) {
-            return port
-        }
-        let port = PortChecker.nextAvailable(startingAt: 18189, excluding: used)
-        backend.localPort = port
-        configuration.backends[index] = backend
-        scheduleSave()
-        showToast("本地端口已调整为 \(port)")
-        return port
     }
 
     private func scheduleRestart(_ id: UUID) {
@@ -1016,6 +998,13 @@ final class AppModel: ObservableObject {
 
     private func check(_ backend: Backend, manual: Bool) {
         guard !isShuttingDown else { return }
+        if backend.transport == .ssh {
+            guard let tunnel = tunnels[backend.id], tunnel.isRunning,
+                  tunnel.backend.localPort == backend.localPort else {
+                if manual { showToast("SSH 隧道尚未连接") }
+                return
+            }
+        }
         if !manual, checkTokens[backend.id] != nil { return }
         if manual { testingIDs.insert(backend.id) }
         checkTokens[backend.id] = nil
