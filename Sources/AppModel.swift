@@ -163,7 +163,11 @@ final class AppModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, !self.isShuttingDown else { return }
             for backend in self.configuration.backends where backend.enabled {
-                self.restartBackend(backend.id)
+                if backend.transport == .ssh, self.tunnels[backend.id] != nil {
+                    self.check(backend, manual: false)
+                } else {
+                    self.restartBackend(backend.id)
+                }
             }
         }
     }
@@ -1096,30 +1100,17 @@ final class AppModel: ObservableObject {
     }
 
     private func handleCheckFailure(id: UUID, message: String, enabled: Bool, manual: Bool) {
-        var shouldRestart = false
         mutateRuntime(id) { runtime in
             runtime.lastChecked = Date()
             runtime.errorMessage = message
             runtime.consecutiveFailures += 1
             if enabled {
-                if runtime.consecutiveFailures >= 2 {
-                    runtime.state = .error
-                    shouldRestart = true
-                } else {
-                    runtime.state = .degraded
-                }
+                runtime.state = runtime.consecutiveFailures >= 2 ? .error : .degraded
             } else {
                 runtime.state = .off
             }
         }
         if manual { showToast("测试失败：\(message)") }
-        if shouldRestart,
-           let backend = configuration.backend(id: id),
-           backend.enabled,
-           backend.transport == .ssh,
-           retryTasks[id] == nil {
-            restartBackend(id)
-        }
     }
 
     private func appendLog(id: UUID, text: String) {
