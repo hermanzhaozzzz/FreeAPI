@@ -108,9 +108,11 @@ private struct SidebarView: View {
             Text("FreeAPI")
                 .font(Typography.wordmark(16))
                 .foregroundStyle(Color.ink)
-            Text("3.0")
-                .font(.system(size: 9.5, weight: .medium))
-                .foregroundStyle(Color.ink3)
+            if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+                Text(verbatim: version)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(Color.ink3)
+            }
             Spacer()
         }
         .padding(.horizontal, 8)
