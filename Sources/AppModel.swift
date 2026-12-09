@@ -44,8 +44,8 @@ final class AppModel: ObservableObject {
 
     init() {
         let sessionConfiguration = URLSessionConfiguration.ephemeral
-        sessionConfiguration.timeoutIntervalForRequest = 5
-        sessionConfiguration.timeoutIntervalForResource = 6
+        sessionConfiguration.timeoutIntervalForRequest = 15
+        sessionConfiguration.timeoutIntervalForResource = 20
         sessionConfiguration.connectionProxyDictionary = [
             "HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0, "ProxyAutoConfigEnable": 0
         ]
@@ -1025,7 +1025,7 @@ final class AppModel: ObservableObject {
             return
         }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 5
+        request.timeoutInterval = 15
         request.cachePolicy = .reloadIgnoringLocalCacheData
         let key = apiKeys[backend.id] ?? ""
         if !key.isEmpty {
@@ -1041,7 +1041,8 @@ final class AppModel: ObservableObject {
                 self.checkTokens[backend.id] = nil
                 self.checks[backend.id] = nil
                 if manual { self.testingIDs.remove(backend.id) }
-                if let urlError = error as? URLError, urlError.code == .cancelled { return }
+                let errorCode = (error as? URLError)?.code
+                if errorCode == .cancelled { return }
 
                 let current = self.configuration.backend(id: backend.id) ?? backend
                 let milliseconds = max(1, Int(Date().timeIntervalSince(startedAt) * 1000))
@@ -1072,8 +1073,21 @@ final class AppModel: ObservableObject {
                         )
                     }
                 } else {
-                    let message = error?.localizedDescription ?? "无法连接"
-                    self.handleCheckFailure(id: backend.id, message: message, enabled: current.enabled, manual: manual)
+                    let message = errorCode == .timedOut
+                        ? "上游响应慢（/models 超时）"
+                        : (error?.localizedDescription ?? "无法连接")
+                    switch errorCode {
+                    case .cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet,
+                         .cannotFindHost, .dnsLookupFailed:
+                        self.handleCheckFailure(id: backend.id, message: message, enabled: current.enabled, manual: manual)
+                    default:
+                        self.mutateRuntime(backend.id) { runtime in
+                            runtime.state = current.enabled ? .degraded : .off
+                            runtime.errorMessage = message
+                            runtime.lastChecked = Date()
+                        }
+                        if manual { self.showToast("测试失败：\(message)") }
+                    }
                 }
             }
         }
