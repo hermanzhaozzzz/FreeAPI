@@ -4,9 +4,11 @@ import Combine
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let model = AppModel()
+    private let webDAV = WebDAVMonitor()
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
     private var mainWindow: NSWindow?
+    private var didPresentKeyReminder = false
     private var cancellables = Set<AnyCancellable>()
     private var terminationSignal: DispatchSourceSignal?
 
@@ -25,13 +27,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.showMainWindow(select: id)
         }
         model.start()
+        webDAV.start()
         observeModel()
         installSignalHandler()
 
+        // A cached or very fast keychain lookup can finish before observation begins.
+        presentKeyReminderIfNeeded()
         if model.backends.isEmpty || model.didMigrate
             || ProcessInfo.processInfo.environment["FREEAPI_SHOW_WINDOW"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                self?.showMainWindow()
+                guard let self, self.mainWindow == nil else { return }
+                self.showMainWindow()
             }
         }
 
@@ -60,7 +66,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showMainWindow()
+        return true
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        webDAV.stop()
         model.shutdown()
         return .terminateNow
     }
@@ -105,7 +117,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func updateStatusItem() {
         guard let button = statusItem?.button else { return }
         let color: NSColor
-        switch model.overallState {
+        let summary = MappingSummary(model: model, webDAV: webDAV)
+        switch summary.state {
         case .connected: color = .systemGreen
         case .connecting, .degraded: color = .systemOrange
         case .error: color = .systemRed
@@ -119,7 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 .baselineOffset: 1
             ]
         )
-        button.toolTip = "FreeAPI · \(model.overallState.label)"
+        button.toolTip = "FreeAPI · \(summary.caption)"
     }
 
     private func showStatusMenu() {
@@ -136,7 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openMainFromMenu() {
-        showMainWindow(select: model.selectedID)
+        showMainWindow()
     }
 
     @objc private func quitFromMenu() {
@@ -151,10 +164,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.animates = true
         popover.contentSize = NSSize(
             width: MenuBarView.width,
-            height: MenuBarView.preferredHeight(rowCount: model.backends.count)
+            height: MenuBarView.preferredHeight(rowCount: model.backends.count + (webDAV.available ? 1 : 0))
         )
         popover.contentViewController = NSHostingController(rootView: MenuBarView(
             model: model,
+            webDAV: webDAV,
             close: { [weak popover] in popover?.performClose(nil) },
             quit: { NSApp.terminate(nil) }
         ))
@@ -163,6 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func observeModel() {
         model.objectWillChange
+            .merge(with: webDAV.objectWillChange)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 DispatchQueue.main.async {
@@ -172,10 +187,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .store(in: &cancellables)
     }
 
+    // Show the explanation once. Only the user's button click can open Security UI.
+    private func presentKeyReminderIfNeeded() {
+        guard !didPresentKeyReminder, model.firstKeyReminderID != nil else { return }
+        didPresentKeyReminder = true
+        guard mainWindow?.isVisible != true, popover?.isShown != true else { return }
+        showMainWindow()
+    }
+
     private func refreshChrome() {
         updateStatusItem()
+        presentKeyReminderIfNeeded()
         guard let popover else { return }
-        let height = MenuBarView.preferredHeight(rowCount: model.backends.count)
+        let height = MenuBarView.preferredHeight(rowCount: model.backends.count + (webDAV.available ? 1 : 0))
         if abs(popover.contentSize.height - height) > 0.5 {
             popover.contentSize = NSSize(width: MenuBarView.width, height: height)
         }
@@ -184,8 +208,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Main window
 
     private func showMainWindow(select id: UUID? = nil) {
-        if let id { model.selectedID = id }
-
         if mainWindow == nil {
             let window = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 1040, height: 720),
@@ -202,7 +224,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.minSize = NSSize(width: 920, height: 640)
             window.isReleasedWhenClosed = false
 
-            let hosting = NSHostingView(rootView: MainWindowView(model: model))
+            let hosting = NSHostingView(rootView: MainWindowView(model: model, webDAV: webDAV))
             hosting.autoresizingMask = [.width, .height]
             window.contentView = hosting
 
@@ -215,6 +237,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         NSApp.activate(ignoringOtherApps: true)
         mainWindow?.makeKeyAndOrderFront(nil)
+        if let id {
+            DispatchQueue.main.async { [weak self] in self?.model.requestedEditor = id }
+        }
     }
 
     // MARK: - Menu

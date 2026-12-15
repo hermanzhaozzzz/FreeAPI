@@ -8,7 +8,7 @@ enum ConfigurationStoreError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .missing:
-            return "还没有配置文件。添加一个后端后会自动保存。"
+            return "还没有配置文件。添加一条映射后会自动保存。"
         case .unreadable(let message):
             return "配置文件无法读取：\(message)"
         }
@@ -16,11 +16,16 @@ enum ConfigurationStoreError: LocalizedError {
 }
 
 enum ConfigurationStore {
+    enum WriteCondition {
+        case unconditional
+        case unchanged(Data?)
+    }
+
     static var directoryURL: URL { ConfigLocation.activeDirectory }
     static var fileURL: URL { directoryURL.appendingPathComponent("config.json") }
     static var legacyBackupURL: URL { directoryURL.appendingPathComponent("config.v1.backup.json") }
 
-    static func load() throws -> (configuration: AppConfiguration, migrated: Bool) {
+    static func load() throws -> (configuration: AppConfiguration, migrated: Bool, data: Data) {
         migrateLocalConfigIfNeeded()
 
         let directory = ConfigLocation.activeDirectory
@@ -53,7 +58,9 @@ enum ConfigurationStore {
 
     static func decode(_ data: Data) throws -> AppConfiguration {
         let decoder = JSONDecoder()
-        if let configuration = try? decoder.decode(AppConfiguration.self, from: data) {
+        if let configuration = try? decoder.decode(AppConfiguration.self, from: data),
+           configuration.version <= AppConfiguration.currentVersion,
+           Set(configuration.backends.map(\.id)).count == configuration.backends.count {
             return configuration
         }
         if let legacy = try? decoder.decode(LegacyConfiguration.self, from: data) {
@@ -62,21 +69,23 @@ enum ConfigurationStore {
         throw ConfigurationStoreError.unreadable("JSON 格式不正确")
     }
 
-    private static func decodeWithLegacy(_ data: Data) throws -> (configuration: AppConfiguration, migrated: Bool) {
+    private static func decodeWithLegacy(_ data: Data) throws -> (configuration: AppConfiguration, migrated: Bool, data: Data) {
         let decoder = JSONDecoder()
-        if let configuration = try? decoder.decode(AppConfiguration.self, from: data) {
-            return (configuration, false)
+        if let configuration = try? decoder.decode(AppConfiguration.self, from: data),
+           configuration.version <= AppConfiguration.currentVersion,
+           Set(configuration.backends.map(\.id)).count == configuration.backends.count {
+            return (configuration, false, data)
         }
         if let legacy = try? decoder.decode(LegacyConfiguration.self, from: data) {
             let configuration = AppConfiguration(backends: [legacy.migratedBackend]).sanitized()
             try? backupLegacy(data)
-            return (configuration, true)
+            return (configuration, true, data)
         }
         throw ConfigurationStoreError.unreadable("JSON 格式不正确")
     }
 
     @discardableResult
-    static func save(_ configuration: AppConfiguration) throws -> Data {
+    static func save(_ configuration: AppConfiguration, condition: WriteCondition = .unconditional) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(configuration)
@@ -91,7 +100,7 @@ enum ConfigurationStore {
             )
         }
         let url = directory.appendingPathComponent("config.json")
-        try coordinatedWrite(data, to: url)
+        try coordinatedWrite(data, to: url, condition: condition)
         try? manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         return data
     }
@@ -117,34 +126,23 @@ enum ConfigurationStore {
         let source = ConfigLocation.defaultDirectory.appendingPathComponent("config.json")
         guard manager.fileExists(atPath: source.path) else { return }
 
-        if manager.fileExists(atPath: target.path) {
-            guard let sourceDate = modificationDate(source),
-                  let targetDate = modificationDate(target),
-                  sourceDate > targetDate else {
-                return
-            }
-        }
+        guard !manager.fileExists(atPath: target.path) else { return }
 
         do {
             try manager.createDirectory(at: directoryURL, withIntermediateDirectories: true)
             let data = try coordinatedRead(source)
-            try coordinatedWrite(data, to: target)
+            try coordinatedWrite(data, to: target, condition: .unchanged(nil))
             try? manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
         } catch {
             ConfigLocation.fallbackToLocalForLaunch(reason: "无法写入 iCloud 配置，已临时使用本机配置")
         }
     }
 
-    private static func modificationDate(_ url: URL) -> Date? {
-        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-        return attributes?[.modificationDate] as? Date
-    }
-
     private static func backupLegacy(_ data: Data) throws {
         let manager = FileManager.default
         let url = legacyBackupURL
         guard !manager.fileExists(atPath: url.path) else { return }
-        try coordinatedWrite(data, to: url)
+        try coordinatedWrite(data, to: url, condition: .unchanged(nil))
         try? manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
@@ -159,7 +157,7 @@ enum ConfigurationStore {
         return try result.get()
     }
 
-    private static func coordinatedWrite(_ data: Data, to url: URL) throws {
+    private static func coordinatedWrite(_ data: Data, to url: URL, condition: WriteCondition = .unconditional) throws {
         var coordinationError: NSError?
         var writeError: Error?
         let options: NSFileCoordinator.WritingOptions = FileManager.default.fileExists(atPath: url.path)
@@ -167,6 +165,13 @@ enum ConfigurationStore {
             : []
         NSFileCoordinator().coordinate(writingItemAt: url, options: options, error: &coordinationError) { writeURL in
             do {
+                if case let .unchanged(expected) = condition {
+                    let current = FileManager.default.fileExists(atPath: writeURL.path)
+                        ? try Data(contentsOf: writeURL) : nil
+                    guard current == expected else {
+                        throw BackendError.invalid("配置文件已在别处更改，请重新载入后再试")
+                    }
+                }
                 try data.write(to: writeURL, options: [.atomic])
             } catch {
                 writeError = error
@@ -174,5 +179,48 @@ enum ConfigurationStore {
         }
         if let coordinationError { throw coordinationError }
         if let writeError { throw writeError }
+    }
+}
+
+/// Stage a new credential identity before publishing its reference. An older Mac that
+/// sees either update first cannot accidentally use the new key with the old URL.
+struct MappingCommit {
+    let configuration: AppConfiguration
+    let saved: Backend
+    let retiredAccount: UUID?
+    private let needsCredential: Bool
+
+    init(current: AppConfiguration, candidate: Backend, key: String, oldKey: String) {
+        var next = current
+        var saved = candidate
+        if let i = next.index(id: candidate.id) {
+            let rotate = key != oldKey || !next.backends[i].hasSameDestination(as: candidate)
+            retiredAccount = rotate ? candidate.id : nil
+            if rotate { saved.id = UUID() }
+            needsCredential = rotate && !key.isEmpty
+            next.backends[i] = saved
+        } else {
+            retiredAccount = nil
+            needsCredential = !key.isEmpty
+            next.backends.append(saved)
+        }
+        next.mode = .parallel
+        configuration = next
+        self.saved = saved
+    }
+
+    func publish(writeCredential: (UUID) -> Bool, discardStaged: (UUID) -> Bool,
+                 persist: (AppConfiguration) throws -> Data) throws -> Data {
+        if needsCredential && !writeCredential(saved.id) {
+            throw BackendError.invalid("iCloud 钥匙串写入失败。请检查钥匙串和同步设置后再保存。")
+        }
+        do {
+            return try persist(configuration)
+        } catch {
+            if needsCredential && !discardStaged(saved.id) {
+                throw BackendError.invalid("保存失败，原映射未变。新凭据未能从钥匙串移除。")
+            }
+            throw error
+        }
     }
 }

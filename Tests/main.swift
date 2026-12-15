@@ -84,10 +84,60 @@ check(emptyPath.healthURL == "http://127.0.0.1:18189/models", "空路径健康�
 check((try? ssh.validated()) != nil, "合法 SSH 配置")
 check((try? direct.validated()) != nil, "合法直连配置")
 
-let parsedDomain = ServiceAddress.parse("api.deepseek.com")
-check(parsedDomain?.scheme == "https", "地址解析默认 https")
-check(parsedDomain?.port == 443, "地址解析默认端口")
-check(parsedDomain?.path == "/v1", "地址解析默认路径")
+let parsedDomain = ServiceAddress.parse("https://api.example.com")
+check(parsedDomain?.scheme == "https" && parsedDomain?.port == 443, "保留明确的 https 和标准端口")
+check(parsedDomain?.path == "", "无路径时保留根路径")
+check(ServiceAddress.parse("http://[::1]:8189/v1/")?.displayURL == "http://[::1]:8189/v1", "IPv6 地址往返")
+for raw in ["api.example.com", "ftp://example.org", "https://u:p@example.org",
+            "https://example.org?p=x", "https://example.org/v1#frag", "http://example.org:",
+            "https://example.org:65536", "https://example.org/../bad", "http://a/b%2Fc"] {
+    check(ServiceAddress.parse(raw) == nil, "拒绝不明确或不受支持的 URL \(raw)")
+}
+var tlsTunnel = ssh
+tlsTunnel.scheme = "https"
+check((try? tlsTunnel.validated()) == nil, "从文件加载的 SSH 目标也不能静默降级为 HTTP")
+var fresh = MappingDraft(original: nil)
+check(fresh.transport == .ssh && (try? fresh.candidate()) == nil, "空草稿默认 SSH 并拒绝空 URL")
+fresh.address = "http://mock.example.invalid:8123/path/"
+fresh.localPort = "22455"
+fresh.sshTarget = "jump"
+let created = try! fresh.candidate()
+check(created.endpoint == "http://127.0.0.1:22455/path" && fresh.requiresTest(for: created, hasStoredKey: false),
+      "新建映射预览与实际路径一致，必须先检查")
+var edit = MappingDraft(original: ssh)
+edit.name = "renamed"
+let justName = try! edit.candidate()
+check(!edit.requiresTest(for: justName, hasStoredKey: true) &&
+      (try? edit.resolvedKey(for: justName, stored: "test")) == "test", "仅改名无需重新输入凭据")
+edit.key = "pending"
+edit.sshTarget = "other"
+check(edit.key.isEmpty && (try? edit.resolvedKey(for: edit.candidate(), stored: "test")) == nil,
+      "更换跳板机清空输入，旧密钥不复用")
+edit.sshTarget = ssh.sshTarget
+check((try? edit.resolvedKey(for: edit.candidate(), stored: "test")) == nil, "切回原目标不恢复已作废的凭据")
+edit.key = "other"
+edit.transport = .direct
+check(edit.key.isEmpty && (try? edit.resolvedKey(for: edit.candidate(), stored: "test")) == nil, "直连切换不带入 SSH 密钥")
+edit.removeKey = true
+check((try? edit.resolvedKey(for: edit.candidate(), stored: "test")) == "", "确认移除后不发送旧密钥")
+edit.removeKey = false
+edit.key = "bad\nvalue"
+check((try? edit.resolvedKey(for: edit.candidate(), stored: "")) == nil, "拒绝无效的请求头")
+let available = { (_: Int) in true }
+let busy = { (_: Int) in false }
+let fixed = AppConfiguration(backends: [ssh])
+var conflict = created
+conflict.localPort = ssh.localPort
+check((try? fixed.validatedMapping(conflict, original: nil, webDAVPort: nil, ownsPort: false, available: available)) == nil,
+      "已保存的端口即使空闲也不能重用")
+check((try? fixed.validatedMapping(created, original: nil, webDAVPort: 22455, ownsPort: false, available: available)) == nil,
+      "保留系统托管 WebDAV 端口")
+check((try? fixed.validatedMapping(created, original: nil, webDAVPort: nil, ownsPort: false, available: busy)) == nil,
+      "其他进程的监听不会被接管")
+check((try? fixed.validatedMapping(justName, original: ssh, webDAVPort: nil, ownsPort: true, available: busy)) != nil,
+      "现有映射可以在原端口自测")
+check((try? fixed.validatedMapping(ssh, original: justName, webDAVPort: nil, ownsPort: true, available: busy)) == nil,
+      "编辑期间原映射变化时拒绝覆盖")
 let parsedHTTP = ServiceAddress.parse("http://11.250.1.209:8189")
 check(parsedHTTP?.scheme == "http", "地址解析保留 http")
 check(parsedHTTP?.port == 8189, "地址解析保留端口")
@@ -168,6 +218,11 @@ let original = AppConfiguration(mode: .single, backends: [ssh, direct])
 let encoded = try! JSONEncoder().encode(original)
 let decoded = try! JSONDecoder().decode(AppConfiguration.self, from: encoded)
 check(decoded == original, "v2 配置往返")
+check(original.sanitized().mode == .parallel && original.sanitized().backends == original.backends, "旧单路保留原启停状态")
+let repeated = try! JSONEncoder().encode(AppConfiguration(backends: [ssh, ssh]))
+check((try? ConfigurationStore.decode(repeated)) == nil, "拒绝有重复身份的配置")
+let future = try! JSONEncoder().encode(AppConfiguration(version: 999, backends: [ssh]))
+check((try? ConfigurationStore.decode(future)) == nil, "新格式配置不能被旧版覆盖")
 
 // MARK: - config store / iCloud migration
 
@@ -220,7 +275,10 @@ do {
         ofItemAtPath: syncLocalDir + "/config.json"
     )
     let loaded = try ConfigurationStore.load()
-    check(loaded.configuration.backends.first?.name == "本机更新", "较新的本机配置覆盖旧 iCloud 副本")
+    check(loaded.configuration.backends.first?.name == "同步已保存", "本机旧副本修改时间更新也不能覆盖已有的 iCloud 配置")
+    let before = ConfigurationStore.currentData()
+    check((try? ConfigurationStore.save(loaded.configuration, condition: .unchanged(Data()))) == nil
+        && ConfigurationStore.currentData() == before, "协调写入时检测冲突，原文件不变")
 } catch {
     check(false, "较新本机配置迁移失败：\(error.localizedDescription)")
 }
@@ -266,7 +324,86 @@ check(ConfigBackupStore.load().count == countBeforeDuplicate, "相同配置不�
 
 try? syncFileManager.removeItem(atPath: syncTestRoot)
 
+var renamed = ssh
+renamed.name = "北极星 API"
+check(renamed.hasSameConnection(as: ssh), "改名保留原连接")
+renamed.apiPath = "/another"
+check(renamed.hasSameTunnel(as: ssh) && !renamed.hasSameConnection(as: ssh), "只改路径可复用隧道")
+renamed.localPort = 19766
+check(!renamed.hasSameTunnel(as: ssh), "端口改动后不能沿用原隧道")
+var health = BackendRuntime()
+health.beginConnection(viaSSH: true)
+health.forwardingReady()
+check(health.remoteState == .connecting && health.lastSuccess == nil, "SSH 已建立不等于 API 可用")
+health.recordHTTP(200, latency: 87, viaSSH: true)
+let lastOK = health.lastSuccess
+check(lastOK != nil && health.state == .connected && health.localState == .connected, "HTTP 成功后完整链路可用")
+check(BackendRuntime.isModelList(Data(#"{"object":"list","data":[]}"#.utf8)) &&
+      !BackendRuntime.isModelList(Data("<html>Login</html>".utf8)), "模型列表与登录页面分开处理")
+health.recordHTTP(200, latency: 72, viaSSH: true, validList: false)
+check(health.state == .degraded && health.lastSuccess == lastOK, "HTTP 200 但未返回模型列表时不报绿")
+for code in [401, 403, 429, 502] {
+    health.recordHTTP(code, latency: 138, viaSSH: true)
+    check(health.state != .connected && health.remoteState != .connected &&
+          health.errorMessage?.contains(String(code)) == true && health.bridgeState == .connected &&
+          health.lastSuccess == lastOK, "HTTP \(code) 仅标记远端异常")
+}
+health.recordFailure("超时", viaSSH: true)
+check(health.latency == nil && health.httpStatus == nil && health.bridgeState == .off &&
+      health.remoteState == .off && health.localState == .connected, "超时清除旧成功值并标记待验证")
+health.recordFailure("上游拒绝", viaSSH: true, upstreamFailure: true)
+check(health.bridgeState == .connected && health.remoteState == .error, "跳板机报告远端拒绝")
+health.recordTunnelExit(status: 255, log: "Permission denied (publickey).")
+check(health.errorMessage?.contains("认证") == true && health.bridgeState == .error &&
+      health.localState == .off && health.remoteState == .off, "SSH 登录失败不会归咎 API")
+health.recordTunnelExit(status: 255, log: "bind: Address already in use")
+check(health.localState == .error && health.bridgeState == .off, "本地端口冲突")
+check([0,1,2,3,4,5,10].map { BackendRuntime.retryDelay(attempt: $0) } == [1,1,2,4,8,15,15], "有上限的重连间隔")
+health.beginConnection(viaSSH: false)
+health.recordHTTP(200, latency: 24, viaSSH: false)
+check(health.localState == .off && health.bridgeState == .off && health.remoteState == .connected, "直连不虚构 SSH")
+
+let now = Date()
+check(!WebDAVMonitor.needsCloudCheck(now.addingTimeInterval(-299), at: now), "近期云端结果可复用")
+check(WebDAVMonitor.needsCloudCheck(now.addingTimeInterval(-300), at: now) &&
+      WebDAVMonitor.needsCloudCheck(now.addingTimeInterval(10), at: now) &&
+      WebDAVMonitor.needsCloudCheck(nil, at: now), "云端检查独立过期且能处理时钟回拨")
+let listener = "tcp4 0 0 127.0.0.1.18786 *.* LISTEN 0 0 131072 131072 51 0\n"
+check(WebDAVMonitor.listenerPID("- 0 local.zotero.kaust-webdav\n51 0 local.zotero.kaust-webdav") == 51,
+      "只识别运行中的服务")
+check(WebDAVMonitor.ownsListener(listener, pid: 51, port: 18786), "本机进程匹配")
+check(!WebDAVMonitor.ownsListener(listener, pid: 56, port: 18786) &&
+      !WebDAVMonitor.ownsListener(listener + "tcp4 0 0 *.18786 *.* LISTEN 0 0 0 0 51\n", pid: 51, port: 18786),
+      "端口归属不明时不得发送凭据")
+let davXML = """
+<D:multistatus xmlns:D="DAV:"><D:response><D:href>/</D:href>
+<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>
+"""
+check(WebDAVMonitor.isRootCollection(Data(davXML.utf8)), "WebDAV 根目录已认证")
+check(!WebDAVMonitor.isRootCollection(Data(davXML.replacingOccurrences(of: "200 OK", with: "403 Forbidden").utf8)),
+      "207 中的失败属性不能误报成功")
+check(WebDAVMonitor.davState(status: 207, validCollection: true) == .connected &&
+      WebDAVMonitor.davState(status: 207, validCollection: false) != .connected &&
+      WebDAVMonitor.davState(status: 401, validCollection: false) == .error &&
+      WebDAVMonitor.davState(status: 403, validCollection: false) == .error, "WebDAV 验证协议和权限")
+
+// The real service is never touched by ordinary unit tests or CI.
+if ProcessInfo.processInfo.environment["FREEAPI_VERIFY_WEBDAV"] == "1" {
+    let observer = WebDAVMonitor()
+    observer.probe()
+    let deadline = Date().addingTimeInterval(42)
+    while observer.checking && Date() < deadline {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+    }
+    let dav = observer.runtime
+    print("WebDAV verification:", dav.localText, dav.bridgeText, dav.remoteText)
+    observer.stop()
+    if dav.state != .connected { exit(2) }
+}
+
 if failures > 0 {
-    fatalError("\(failures) model test(s) failed")
+    print("\(failures) model test(s) failed")
+    exit(1)
 }
 print("PASS models")

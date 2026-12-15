@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import LocalAuthentication
 
 enum KeychainStore {
     private static let service = "local.freeapi.apikey"
@@ -16,54 +17,85 @@ enum KeychainStore {
         return query
     }
 
-    static func read(account: String) -> String? {
-        if let value = read(account: account, synchronizable: true) {
-            return value
-        }
-        guard let value = read(account: account, synchronizable: false) else {
-            return nil
-        }
-        // Older builds stored a local-only item. Keep it, but try to add a
-        // synchronizable copy so iCloud Keychain users get it on other Macs.
-        _ = write(value, account: account, synchronizable: true)
-        return value
+    enum Lookup {
+        case found(String, legacy: Bool)
+        case missing
+        case authorizationRequired
+        case unavailable(Int32)
     }
 
-    private static func read(account: String, synchronizable: Bool) -> String? {
+    private static let legacyLock = NSLock()
+
+    static func existing(account: String, interactive: Bool) -> Lookup {
+        let cloud = read(account: account, synchronizable: true, interactive: interactive)
+        guard case .missing = cloud else { return cloud }
+        // An older local item is eligible only when there is no synced item.
+        // A denied, locked or unavailable cloud keychain is never an invitation to fall back.
+        guard legacyLock.lock(before: Date().addingTimeInterval(1)) else { return .unavailable(errSecNotAvailable) }
+        defer { legacyLock.unlock() }
+        if interactive { return read(account: account, synchronizable: false, interactive: true) }
+        return withSilentLegacyAccess {
+            read(account: account, synchronizable: false, interactive: false)
+        } ?? .authorizationRequired
+    }
+
+    private static func read(account: String, synchronizable: Bool, interactive: Bool) -> Lookup {
         var query = baseQuery(account: account, synchronizable: synchronizable)
+        if synchronizable && !interactive {
+            let context = LAContext()
+            context.interactionNotAllowed = true
+            query[kSecUseAuthenticationContext as String] = context
+        }
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        switch status {
+        case errSecSuccess:
+            guard let data = item as? Data, let value = String(data: data, encoding: .utf8) else {
+                return .unavailable(errSecDecode)
+            }
+            return .found(value, legacy: !synchronizable)
+        case errSecItemNotFound: return .missing
+        case errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled:
+            return .authorizationRequired
+        default: return .unavailable(status)
+        }
+    }
+
+    // LAContext only covers the data protection keychain. For old login items
+    // suppress the legacy Security UI for this call and restore the previous state.
+    private static func withSilentLegacyAccess<Result>(_ action: () -> Result) -> Result? {
+        var allowed: DarwinBoolean = false
+        guard SecKeychainGetUserInteractionAllowed(&allowed) == errSecSuccess,
+              SecKeychainSetUserInteractionAllowed(false) == errSecSuccess else { return nil }
+        defer { _ = SecKeychainSetUserInteractionAllowed(allowed.boolValue) }
+        return action()
+    }
+
+    /// Copy only after the owner opts in. Never replace an existing, different cloud value.
+    static func importLegacy(_ value: String, account: String) -> Bool {
+        guard !value.isEmpty else { return false }
+        var item = baseQuery(account: account, synchronizable: true)
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlocked
+        item[kSecValueData as String] = Data(value.utf8)
+        let status = SecItemAdd(item as CFDictionary, nil)
+        guard status == errSecSuccess || status == errSecDuplicateItem else { return false }
+        if case let .found(saved, _) = read(account: account, synchronizable: true, interactive: false) {
+            return saved == value
+        }
+        return false
     }
 
     @discardableResult
     static func write(_ value: String, account: String) -> Bool {
-        if value.isEmpty {
-            delete(account: account)
-            return true
-        }
-        if write(value, account: account, synchronizable: true) {
-            return true
-        }
-        return write(value, account: account, synchronizable: false)
-    }
-
-    private static func write(_ value: String, account: String, synchronizable: Bool) -> Bool {
+        if value.isEmpty { return delete(account: account) }
         let data = Data(value.utf8)
-        var attributes: [String: Any] = [
+        let attributes: [String: Any] = [
             kSecValueData as String: data,
-            kSecAttrAccessible as String: synchronizable
-                ? kSecAttrAccessibleWhenUnlocked
-                : kSecAttrAccessibleAfterFirstUnlock
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlocked
         ]
-        if synchronizable {
-            attributes[kSecAttrSynchronizable as String] = kCFBooleanTrue
-        }
-
-        let query = baseQuery(account: account, synchronizable: synchronizable)
+        let query = baseQuery(account: account, synchronizable: true)
         let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
         if updateStatus == errSecSuccess { return true }
         guard updateStatus == errSecItemNotFound else { return false }
@@ -73,8 +105,15 @@ enum KeychainStore {
         return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
     }
 
-    static func delete(account: String) {
-        SecItemDelete(baseQuery(account: account, synchronizable: true) as CFDictionary)
-        SecItemDelete(baseQuery(account: account, synchronizable: false) as CFDictionary)
+    @discardableResult
+    static func delete(account: String) -> Bool {
+        let cloud = SecItemDelete(baseQuery(account: account, synchronizable: true) as CFDictionary)
+        guard cloud == errSecSuccess || cloud == errSecItemNotFound else { return false }
+        guard legacyLock.try() else { return false }
+        defer { legacyLock.unlock() }
+        return withSilentLegacyAccess {
+            let local = SecItemDelete(baseQuery(account: account, synchronizable: false) as CFDictionary)
+            return local == errSecSuccess || local == errSecItemNotFound
+        } ?? false
     }
 }

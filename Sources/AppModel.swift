@@ -5,12 +5,22 @@ import Combine
 
 final class AppModel: ObservableObject {
     @Published private(set) var configuration: AppConfiguration
-    @Published var selectedID: UUID?
-    @Published private(set) var selectedIDs: Set<UUID> = []
-    private var selectionAnchorID: UUID?
+    @Published var requestedEditor: UUID?
     @Published var searchText: String = ""
     @Published private(set) var runtimes: [UUID: BackendRuntime] = [:]
     @Published private(set) var apiKeys: [UUID: String] = [:]
+    @Published private(set) var legacyKeys: Set<UUID> = []
+    private enum KeyAccess: Equatable {
+        case loading, authorizing, migrating, ready, authorizationRequired, unavailable(Int32)
+    }
+
+    @Published private var keyAccess: [UUID: KeyAccess] = [:]
+    private var readTokens: [UUID: UUID] = [:]
+    private var pendingKeyChecks: [UUID: Bool] = [:]
+    @Published private(set) var recentlyDeleted: Backend?
+    private var deletionTask: DispatchWorkItem?
+    private var deletedIndex = 0
+    private var releasingPorts = Set<Int>()
     @Published private(set) var testingIDs: Set<UUID> = []
     @Published private(set) var toast: String?
     @Published private(set) var startupError: String?
@@ -26,11 +36,9 @@ final class AppModel: ObservableObject {
     private var tunnels: [UUID: TunnelController] = [:]
     private var retryTasks: [UUID: DispatchWorkItem] = [:]
     private var retryAttempts: [UUID: Int] = [:]
-    private var editTasks: [UUID: DispatchWorkItem] = [:]
-    private var saveTask: DispatchWorkItem?
-    private var keySaveTasks: [UUID: DispatchWorkItem] = [:]
     private var checks: [UUID: URLSessionDataTask] = [:]
     private var checkTokens: [UUID: UUID] = [:]
+    private var checkLogs: [UUID: String] = [:]
     private var toastTask: DispatchWorkItem?
     private var healthTimer: Timer?
     private let monitor = NWPathMonitor()
@@ -40,23 +48,25 @@ final class AppModel: ObservableObject {
     private var lastPathSatisfied: Bool?
     private var configWatchTimer: Timer?
     private var lastKnownConfigData: Data?
+    // Legacy and manually edited files may reuse a credential ID for a different host.
+    private var credentialOrigins: [UUID: Backend] = [:]
     private var isApplyingRemoteConfig = false
 
-    init() {
-        let sessionConfiguration = URLSessionConfiguration.ephemeral
-        sessionConfiguration.timeoutIntervalForRequest = 15
-        sessionConfiguration.timeoutIntervalForResource = 20
-        sessionConfiguration.connectionProxyDictionary = [
-            "HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0, "ProxyAutoConfigEnable": 0
-        ]
-        session = URLSession(configuration: sessionConfiguration)
+    private let guardianOverride: String?
+
+    init(guardianOverride: String? = nil) {
+        self.guardianOverride = guardianOverride
+        session = APIProbeSession.make()
 
         do {
             let loaded = try ConfigurationStore.load()
             configuration = loaded.configuration.sanitized()
             startupError = nil
             didMigrate = loaded.migrated
-            if loaded.migrated { _ = try? ConfigurationStore.save(configuration) }
+            lastKnownConfigData = loaded.data
+            if loaded.migrated {
+                lastKnownConfigData = (try? ConfigurationStore.save(configuration, condition: .unchanged(loaded.data))) ?? loaded.data
+            }
         } catch let error as ConfigurationStoreError {
             configuration = AppConfiguration()
             if case .missing = error {
@@ -69,23 +79,139 @@ final class AppModel: ObservableObject {
             startupError = error.localizedDescription
         }
 
-        selectedID = configuration.backends.first?.id
-        if let selectedID {
-            selectedIDs = [selectedID]
-            selectionAnchorID = selectedID
+        backups = ConfigBackupStore.load()
+        for backup in backups.reversed() {
+            for row in backup.configuration.backends where credentialOrigins[row.id] == nil {
+                credentialOrigins[row.id] = row
+            }
         }
         for backend in configuration.backends {
-            if let key = KeychainStore.read(account: backend.id.uuidString) {
-                apiKeys[backend.id] = key
-            }
+            readKey(for: backend)
             runtimes[backend.id] = BackendRuntime()
         }
-        lastKnownConfigData = ConfigurationStore.currentData()
         configLocationWarning = ConfigLocation.fallbackWarning
-        backups = ConfigBackupStore.load()
         if backups.isEmpty, !configuration.backends.isEmpty {
             backups = ConfigBackupStore.add(configuration: configuration, summary: "初始配置")
         }
+    }
+
+    // All model mutations stay on the main thread. Each mapping has its own
+    // read generation so an old dialog cannot publish into a different route.
+    func isLoadingKey(_ id: UUID) -> Bool {
+        keyAccess[id] == .loading || keyAccess[id] == .authorizing || keyAccess[id] == .migrating
+    }
+
+    func needsKeyAuthorization(_ id: UUID) -> Bool { keyAccess[id] == .authorizationRequired }
+
+    var firstKeyReminderID: UUID? {
+        guard !isShuttingDown else { return nil }
+        return backends.first { $0.enabled && needsKeyAuthorization($0.id) }?.id
+    }
+
+    func keyAuthorizationTip(_ id: UUID) -> String? {
+        guard needsKeyAuthorization(id) || keyAccess[id] == .authorizing else { return nil }
+        return "核对无误后，建议选择「始终允许」（Always Allow）"
+    }
+
+    func keyNotice(_ id: UUID) -> String? {
+        switch keyAccess[id] {
+        case .migrating: return "正在存入 iCloud 钥匙串"
+        case .loading: return "正在读取检查用密钥"
+        case .authorizing: return "等待系统授权。隧道与其他映射可独立运行。"
+        case .authorizationRequired: return "API 检查需要读取钥匙串。请在授权时选择「始终允许」。"
+        case .unavailable(let status): return "钥匙串暂时无法读取（\(status)），请解锁后重试。"
+        case .ready, nil: return nil
+        }
+    }
+
+    func authorizeKey(_ id: UUID) {
+        guard !isShuttingDown, let backend = backend(id: id), !isLoadingKey(id),
+              keyNotice(id) != nil else { return }
+        readKey(for: backend, interactive: needsKeyAuthorization(id))
+        if backend.enabled { check(backend, manual: false) }
+    }
+
+    func migrateLegacyKey(_ id: UUID) {
+        guard !isShuttingDown, let original = backend(id: id), keyAccess[id] == .ready,
+              legacyKeys.contains(id), let key = apiKeys[id], !key.isEmpty,
+              credentialOrigins[id]?.hasSameDestination(as: original) == true else { return }
+        let token = UUID()
+        readTokens[id] = token
+        keyAccess[id] = .migrating
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let imported = KeychainStore.importLegacy(key, account: id.uuidString)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isShuttingDown, self.readTokens[id] == token,
+                      let current = self.backend(id: id), current.hasSameDestination(as: original) else { return }
+                self.readTokens[id] = nil
+                self.keyAccess[id] = .ready
+                if imported { self.legacyKeys.remove(id) }
+                self.showToast(imported ? "已存入可同步钥匙串，保留本机原件" : "无法存入可同步钥匙串。请核对签名、权限和已有条目。")
+                if let manual = self.pendingKeyChecks.removeValue(forKey: id), current.enabled {
+                    self.check(current, manual: manual)
+                }
+            }
+        }
+    }
+
+    private func readKey(for backend: Backend, interactive: Bool = false) {
+        let id = backend.id
+        readTokens[id] = nil
+        if let known = credentialOrigins[id], !known.hasSameDestination(as: backend) {
+            keyAccess[id] = .ready
+            apiKeys[id] = nil
+            legacyKeys.remove(id)
+            return
+        }
+        credentialOrigins[id] = backend
+        let token = UUID()
+        readTokens[id] = token
+        keyAccess[id] = interactive ? .authorizing : .loading
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = KeychainStore.existing(account: id.uuidString, interactive: interactive)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isShuttingDown, self.readTokens[id] == token,
+                      let current = self.backend(id: id), current.hasSameDestination(as: backend) else { return }
+                self.readTokens[id] = nil
+                let previous = self.apiKeys[id]
+                self.legacyKeys.remove(id)
+                self.apiKeys[id] = nil
+                switch result {
+                case let .found(value, legacy):
+                    self.apiKeys[id] = value
+                    if legacy { self.legacyKeys.insert(id) }
+                    self.keyAccess[id] = .ready
+                case .missing: self.keyAccess[id] = .ready
+                case .authorizationRequired: self.keyAccess[id] = .authorizationRequired
+                case .unavailable(let code): self.keyAccess[id] = .unavailable(code)
+                }
+                let waiting = self.pendingKeyChecks.removeValue(forKey: id)
+                let refresh = self.started && (previous != self.apiKeys[id] || self.keyAccess[id] != .ready)
+                if current.enabled && (waiting != nil || refresh) {
+                    self.cancelCheck(id)
+                    self.check(current, manual: waiting ?? false)
+                }
+            }
+        }
+    }
+
+    private func awaitKey(_ backend: Backend, manual: Bool) -> Bool {
+        let id = backend.id
+        guard keyAccess[id] != .ready else { return false }
+        if keyAccess[id] == .migrating { return false }
+        let waiting = isLoadingKey(id)
+        if waiting { pendingKeyChecks[id] = manual || pendingKeyChecks[id] == true }
+        let message = keyNotice(id) ?? "尚未读取密钥"
+        mutateRuntime(id) { runtime in
+            runtime.state = waiting ? .connecting : .degraded
+            runtime.remoteState = runtime.state
+            runtime.remoteText = waiting ? "等待读取密钥" : "待验证"
+            runtime.httpStatus = nil
+            runtime.latency = nil
+            runtime.errorMessage = waiting ? nil : message
+        }
+        if manual { showToast(message) }
+        return true
     }
 
     // MARK: - Lifecycle
@@ -108,6 +234,8 @@ final class AppModel: ObservableObject {
     func shutdown() {
         guard !isShuttingDown else { return }
         isShuttingDown = true
+        readTokens.removeAll()
+        pendingKeyChecks.removeAll()
         healthTimer?.invalidate()
         healthTimer = nil
         configWatchTimer?.invalidate()
@@ -116,12 +244,10 @@ final class AppModel: ObservableObject {
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
         }
-        saveTask?.cancel()
-        saveNow()
-        flushKeys()
+        finishDeletion()
         for work in retryTasks.values { work.cancel() }
-        for work in editTasks.values { work.cancel() }
         for task in checks.values { task.cancel() }
+        session.invalidateAndCancel()
         for tunnel in tunnels.values { tunnel.stop() }
         tunnels.removeAll()
     }
@@ -163,10 +289,11 @@ final class AppModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, !self.isShuttingDown else { return }
             for backend in self.configuration.backends where backend.enabled {
-                if backend.transport == .ssh, self.tunnels[backend.id] != nil {
-                    self.check(backend, manual: false)
+                if backend.transport == .ssh, self.tunnels[backend.id] == nil {
+                    self.cancelRetry(backend.id)
+                    self.startBackend(backend.id)
                 } else {
-                    self.restartBackend(backend.id)
+                    self.check(backend, manual: false)
                 }
             }
         }
@@ -175,29 +302,13 @@ final class AppModel: ObservableObject {
     // MARK: - Reading state
 
     var backends: [Backend] { configuration.backends }
-    var mode: RunMode { configuration.mode }
     var enabledCount: Int { configuration.backends.filter(\.enabled).count }
-    var connectedCount: Int {
-        configuration.backends.filter { $0.enabled && state(for: $0) == .connected }.count
-    }
-
     var filteredBackends: [Backend] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !query.isEmpty else { return configuration.backends }
         return configuration.backends.filter {
-            ($0.name + " " + $0.host).lowercased().contains(query)
+            [$0.name, $0.host, $0.endpoint, $0.sshTarget].joined(separator: " ").lowercased().contains(query)
         }
-    }
-
-    var overallState: ConnectionState {
-        let enabled = configuration.backends.filter(\.enabled)
-        guard !enabled.isEmpty else { return .off }
-        let states = enabled.map { state(for: $0) }
-        if states.contains(.error) { return .error }
-        if states.allSatisfy({ $0 == .connected }) { return .connected }
-        if states.contains(.degraded) { return .degraded }
-        if states.contains(.connecting) { return .connecting }
-        return .off
     }
 
     func backend(id: UUID) -> Backend? { configuration.backend(id: id) }
@@ -255,67 +366,75 @@ final class AppModel: ObservableObject {
 
     func isTesting(_ id: UUID) -> Bool { testingIDs.contains(id) }
 
-    // MARK: - Selection and editing
-
-    func select(_ id: UUID, extending: Bool = false, within order: [UUID]? = nil) {
-        guard configuration.index(id: id) != nil else { return }
-        let ids = order ?? configuration.backends.map(\.id)
-        guard let targetIndex = ids.firstIndex(of: id) else { return }
-        if extending,
-           let anchor = selectionAnchorID,
-           let anchorIndex = ids.firstIndex(of: anchor) {
-            let low = min(anchorIndex, targetIndex)
-            let high = max(anchorIndex, targetIndex)
-            selectedIDs = Set(ids[low...high])
-        } else {
-            selectedIDs = [id]
-            selectionAnchorID = id
-        }
-        selectedID = id
-    }
-
-    var selectedBackends: [Backend] {
-        configuration.backends.filter { selectedIDs.contains($0.id) }
-    }
-
     func openMainWindow(select id: UUID? = nil) {
-        if let id { select(id) }
+        if id == nil { searchText = "" }
         onOpenWindow?(id)
     }
 
-    func updateBackend(id: UUID, _ mutate: (inout Backend) -> Void) {
-        guard let index = configuration.index(id: id) else { return }
-        let previous = configuration.backends[index]
-        var backend = previous
-        mutate(&backend)
-        configuration.backends[index] = backend
-        scheduleSave()
-        guard backend.enabled else { return }
+    // MARK: - Explicit edits
 
-        let tunnelChanged = previous.transport != backend.transport
-            || previous.host != backend.host
-            || previous.port != backend.port
-            || previous.localPort != backend.localPort
-            || previous.sshTarget != backend.sshTarget
-        if tunnelChanged {
-            scheduleRestart(id)
-        } else if previous.scheme != backend.scheme || previous.apiPath != backend.apiPath {
-            scheduleCheck(id)
+    private var davPort: Int? { WebDAVMonitor().available ? WebDAVMonitor.port : nil }
+
+    var reservedPorts: Set<Int> {
+        var ports = Set(backends.filter { $0.transport == .ssh }.compactMap(\.localPort))
+        if let davPort { ports.insert(davPort) }
+        return ports.union(releasingPorts)
+    }
+
+    func validateMapping(_ candidate: Backend, original: Backend?) throws -> Backend {
+        let tunnel = tunnels[candidate.id]
+        let owns = tunnel?.isRunning == true && tunnel?.isForwarding == true
+            && tunnel?.backend.localPort == candidate.localPort
+        return try configuration.validatedMapping(candidate, original: original, webDAVPort: davPort, ownsPort: owns)
+    }
+
+    func saveMapping(_ candidate: Backend, key: String, original: Backend?) throws {
+        try requireReadableConfig()
+        let checked = try validateMapping(candidate, original: original)
+        if original != nil, let notice = keyNotice(checked.id) {
+            throw BackendError.invalid(notice)
+        }
+        let priorKey = apiKey(for: checked.id)
+        if let original, original.enabled != checked.enabled {
+            throw BackendError.invalid("映射状态已改变，请重新打开编辑页")
+        }
+        let commit = MappingCommit(current: configuration, candidate: checked, key: key, oldKey: priorKey)
+        let expected = lastKnownConfigData
+        let data = try commit.publish(
+            writeCredential: { KeychainStore.write(key, account: $0.uuidString) },
+            discardStaged: { KeychainStore.delete(account: $0.uuidString) },
+            persist: { try ConfigurationStore.save($0, condition: .unchanged(expected)) }
+        )
+        let summary = commit.retiredAccount == nil ? nil : "更新「\(checked.name)」的连接或凭据"
+        accept(commit.configuration, data: data, summary: summary, confirmed: (commit.saved.id, key))
+        searchText = ""
+        if let retired = commit.retiredAccount, !priorKey.isEmpty,
+           !KeychainStore.delete(account: retired.uuidString) {
+            showToast("映射已更新，但未能移除旧钥匙串条目")
+        } else {
+            showToast(original == nil ? "已添加「\(checked.name)」" : "已保存「\(checked.name)」")
         }
     }
 
-    func setAPIKey(_ value: String, for id: UUID) {
-        apiKeys[id] = value
-        keySaveTasks[id]?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            KeychainStore.write(self.apiKeys[id] ?? "", account: id.uuidString)
-        }
-        keySaveTasks[id] = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+    private func accept(_ next: AppConfiguration, data: Data, summary: String? = nil,
+                        confirmed: (UUID, String)? = nil) {
+        let description = summary ?? ConfigurationDiff.summary(from: configuration, to: next)
+        lastKnownConfigData = data
+        backups = ConfigBackupStore.add(configuration: next, summary: description)
+        applyLoadedConfiguration(next, confirmed: confirmed, refreshKeys: false)
     }
 
-    // MARK: - Commands
+    private func requireReadableConfig() throws {
+        guard startupError == nil else {
+            throw BackendError.invalid("现有配置无法读取，已阻止覆盖。请先在设置中重新载入配置。")
+        }
+    }
+
+    private func commit(_ next: AppConfiguration, summary: String? = nil) throws {
+        try requireReadableConfig()
+        let data = try ConfigurationStore.save(next, condition: .unchanged(lastKnownConfigData))
+        accept(next, data: data, summary: summary)
+    }
 
     func refreshLaunchAtLogin() {
         let state = LaunchAtLogin.state
@@ -342,242 +461,69 @@ final class AppModel: ObservableObject {
         LaunchAtLogin.openSystemSettings()
     }
 
-    func setMode(_ mode: RunMode) {
-        guard mode != configuration.mode else { return }
-        configuration.mode = mode
-        if mode == .single {
-            let keep = selectedID
-                ?? configuration.backends.first(where: { $0.enabled })?.id
-                ?? configuration.backends.first?.id
-            for backend in configuration.backends where backend.id != keep {
-                if backend.enabled { stopBackend(backend.id) }
-                if let index = configuration.index(id: backend.id) {
-                    configuration.backends[index].enabled = false
-                }
-            }
-            if let keep, let index = configuration.index(id: keep) {
-                configuration.backends[index].enabled = true
-                selectedID = keep
-                selectedIDs = [keep]
-                selectionAnchorID = keep
-                startBackend(keep)
-            }
-        } else {
-            for backend in configuration.backends where backend.enabled {
-                startBackend(backend.id)
-            }
-        }
-        scheduleSave()
-        showToast(mode == .single ? "单路模式：只运行当前选中的后端" : "并行模式：每个后端使用独立本地端口")
-    }
-
     func setEnabled(_ enabled: Bool, for id: UUID) {
-        guard let index = configuration.index(id: id) else { return }
-        if enabled {
-            do {
-                var backend = try configuration.backends[index].validated()
-                backend.enabled = true
-                if configuration.mode == .single {
-                    for other in configuration.backends where other.id != id && other.enabled {
-                        stopBackend(other.id)
-                        if let otherIndex = configuration.index(id: other.id) {
-                            configuration.backends[otherIndex].enabled = false
-                        }
-                    }
-                    selectedID = id
-                    selectedIDs = [id]
-                    selectionAnchorID = id
-                }
-                configuration.backends[index] = backend
-                scheduleSave()
-                startBackend(id)
-            } catch {
-                mutateRuntime(id) { runtime in
-                    runtime.state = .error
-                    runtime.errorMessage = error.localizedDescription
-                }
-                showToast(error.localizedDescription)
-            }
-        } else {
-            configuration.backends[index].enabled = false
-            stopBackend(id)
-            scheduleSave()
+        guard let i = configuration.index(id: id), backends[i].enabled != enabled else { return }
+        do {
+            var next = configuration
+            if enabled { next.backends[i] = try validateMapping(backends[i], original: backends[i]) }
+            next.backends[i].enabled = enabled
+            try commit(next)
+        } catch {
+            showToast(error.localizedDescription)
         }
     }
 
-    func setTransport(_ transport: BackendTransport, for id: UUID) {
-        let used = Set(configuration.backends.filter { $0.id != id }.compactMap(\.localPort))
-        updateBackend(id: id) { backend in
-            backend.transport = transport
-            if transport == .ssh && backend.localPort == nil {
-                backend.localPort = PortChecker.nextAvailable(startingAt: 18189, excluding: used)
-            }
-        }
-    }
-
-    func setAllEnabled(_ enabled: Bool) {
-        if enabled {
-            if configuration.mode == .single {
-                if let keep = selectedID ?? configuration.backends.first?.id {
-                    setEnabled(true, for: keep)
-                }
-            } else {
-                for backend in configuration.backends where !backend.enabled {
-                    setEnabled(true, for: backend.id)
-                }
-            }
-        } else {
-            for backend in configuration.backends where backend.enabled {
-                setEnabled(false, for: backend.id)
-            }
-        }
-    }
-
-    func addBackend(transport: BackendTransport = .ssh) {
-        let used = Set(configuration.backends.compactMap(\.localPort))
-        let name = "新后端 \(configuration.backends.count + 1)"
-        let backend: Backend
-        switch transport {
-        case .ssh:
-            backend = Backend(
-                name: name,
-                transport: .ssh,
-                scheme: "http",
-                host: "",
-                port: 8080,
-                apiPath: "/v1",
-                localPort: PortChecker.nextAvailable(startingAt: 18189, excluding: used),
-                sshTarget: "",
-                enabled: false
-            )
-        case .direct:
-            backend = Backend(
-                name: name,
-                transport: .direct,
-                scheme: "https",
-                host: "",
-                port: 443,
-                apiPath: "/v1",
-                localPort: nil,
-                sshTarget: "",
-                enabled: false
-            )
-        }
-        configuration.backends.append(backend)
-        selectedID = backend.id
-        selectedIDs = [backend.id]
-        selectionAnchorID = backend.id
-        runtimes[backend.id] = BackendRuntime()
-        scheduleSave()
-        showToast(transport == .ssh ? "已添加 SSH 后端，填写地址后启用" : "已添加直连后端，填写地址后启用")
-    }
-
-    @discardableResult
-    func addService(address: String, key: String) throws -> Backend {
-        guard let parsed = ServiceAddress.parse(address) else {
-            throw BackendError.invalid("请填写完整的 API 地址")
-        }
-        let candidate = Backend(
-            name: parsed.host,
-            transport: .direct,
-            scheme: parsed.scheme,
-            host: parsed.host,
-            port: parsed.port,
-            apiPath: parsed.path,
-            localPort: nil,
-            sshTarget: "",
-            enabled: true
-        )
-        let backend = try candidate.validated()
-        configuration.backends.append(backend)
-        selectedID = backend.id
-        selectedIDs = [backend.id]
-        selectionAnchorID = backend.id
-        runtimes[backend.id] = BackendRuntime()
-        if configuration.mode == .single {
-            for other in configuration.backends where other.id != backend.id && other.enabled {
-                setEnabled(false, for: other.id)
-            }
-        }
-        if !key.isEmpty {
-            setAPIKey(key, for: backend.id)
-        }
-        scheduleSave()
-        startBackend(backend.id)
-        showToast("已添加并测试「\(backend.name)」")
-        return backend
-    }
-
-    func deleteSelected() {
-        let ids = selectedIDs
-        guard !ids.isEmpty else { return }
-        let firstIndex = configuration.backends.firstIndex { ids.contains($0.id) } ?? 0
-        let removed = configuration.backends.filter { ids.contains($0.id) }.count
-        for id in ids {
-            if configuration.backend(id: id)?.enabled == true { stopBackend(id) }
-            keySaveTasks[id]?.cancel()
-            keySaveTasks[id] = nil
-            KeychainStore.delete(account: id.uuidString)
-            apiKeys.removeValue(forKey: id)
-            runtimes.removeValue(forKey: id)
-        }
-        configuration.backends.removeAll { ids.contains($0.id) }
-        let next: Backend?
-        if configuration.backends.isEmpty {
-            next = nil
-        } else if firstIndex < configuration.backends.count {
-            next = configuration.backends[firstIndex]
-        } else {
-            next = configuration.backends.last
-        }
-        selectedID = next?.id
-        selectedIDs = next.map { Set([$0.id]) } ?? []
-        selectionAnchorID = next?.id
-        scheduleSave()
-        showToast(removed == 1 ? "已删除 1 个服务" : "已删除 \(removed) 个服务")
-    }
-
-    func toggleSelectedEnabled() {
-        let selected = selectedBackends
-        guard !selected.isEmpty else { return }
-        let allOn = selected.allSatisfy(\.enabled)
-        if !allOn && configuration.mode == .single {
-            if let primary = selectedID ?? selected.first?.id {
-                setEnabled(true, for: primary)
-            }
-            showToast("单路模式只启用当前服务")
+    func deleteBackend(_ backend: Backend) {
+        guard keyAccess[backend.id] != .migrating else { showToast("请等待密钥保存完成"); return }
+        guard backend == configuration.backend(id: backend.id),
+              let index = configuration.index(id: backend.id) else {
+            showToast("映射已更改，请重新确认")
             return
         }
-        for backend in selected {
-            setEnabled(!allOn, for: backend.id)
+        do {
+            var next = configuration
+            next.backends.remove(at: index)
+            try commit(next)
+            finishDeletion()
+            deletedIndex = index
+            recentlyDeleted = backend
+            let work = DispatchWorkItem { [weak self] in self?.finishDeletion() }
+            deletionTask = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: work)
+        } catch {
+            showToast(error.localizedDescription)
         }
-        showToast(allOn ? "已禁用 \(selected.count) 个服务" : "已启用 \(selected.count) 个服务")
     }
 
-    func deleteBackend(_ id: UUID) {
-        if configuration.backend(id: id)?.enabled == true { stopBackend(id) }
-        configuration.backends.removeAll { $0.id == id }
-        runtimes.removeValue(forKey: id)
-        apiKeys.removeValue(forKey: id)
-        KeychainStore.delete(account: id.uuidString)
-        selectedIDs.remove(id)
-        if selectedID == id {
-            if let next = configuration.backends.first {
-                selectedID = next.id
-                selectedIDs = [next.id]
-                selectionAnchorID = next.id
-            } else {
-                selectedID = nil
-                selectedIDs = []
-                selectionAnchorID = nil
-            }
+    func undoDeletion() {
+        guard let removed = recentlyDeleted else { return }
+        do {
+            var next = configuration
+            _ = try configuration.validatedMapping(removed, original: nil, webDAVPort: davPort,
+                                                  ownsPort: false, available: { _ in true })
+            next.backends.insert(removed, at: min(deletedIndex, backends.count))
+            try commit(next, summary: "撤销删除「\(removed.name)」")
+            finishDeletion()
+            showToast("已恢复「\(removed.name)」")
+        } catch {
+            showToast(error.localizedDescription)
         }
-        scheduleSave()
-        showToast("已删除后端")
+    }
+
+    private func finishDeletion() {
+        deletionTask?.cancel()
+        deletionTask = nil
+        guard let removed = recentlyDeleted else { return }
+        recentlyDeleted = nil
+        guard configuration.backend(id: removed.id) == nil,
+              ConfigurationStore.currentData() == lastKnownConfigData else { return }
+        if !KeychainStore.delete(account: removed.id.uuidString) {
+            showToast("已移除映射，旧钥匙串条目未能清除")
+        }
     }
 
     func testConnection(_ id: UUID) {
-        guard let backend = configuration.backend(id: id) else { return }
+        guard let backend = configuration.backend(id: id), backend.enabled else { return }
         do {
             _ = try backend.validated()
         } catch {
@@ -585,6 +531,14 @@ final class AppModel: ObservableObject {
             return
         }
         check(backend, manual: true)
+    }
+
+    func retryConnection(_ id: UUID) {
+        guard configuration.backend(id: id)?.enabled == true else {
+            showToast("请先启用服务")
+            return
+        }
+        restartBackend(id)
     }
 
     func showToast(_ message: String) {
@@ -606,7 +560,7 @@ final class AppModel: ObservableObject {
     }
 
     func useLocalLocation() {
-        switchConfigLocation(loadExisting: false) { ConfigLocation.useLocal() }
+        switchConfigLocation(loadExisting: true) { ConfigLocation.useLocal() }
     }
 
     func chooseConfigFolder() {
@@ -627,7 +581,7 @@ final class AppModel: ObservableObject {
         do {
             let loaded = try ConfigurationStore.load()
             applyLoadedConfiguration(loaded.configuration)
-            lastKnownConfigData = ConfigurationStore.currentData()
+            lastKnownConfigData = loaded.data
             if loaded.migrated { saveNow() }
             showToast("已重新载入配置")
         } catch {
@@ -650,7 +604,7 @@ final class AppModel: ObservableObject {
             do {
                 let loaded = try ConfigurationStore.load()
                 applyLoadedConfiguration(loaded.configuration)
-                lastKnownConfigData = ConfigurationStore.currentData()
+                lastKnownConfigData = loaded.data
                 if loaded.migrated { saveNow() }
                 showToast("已载入 \(ConfigLocation.displayName) 的配置")
             } catch {
@@ -659,7 +613,8 @@ final class AppModel: ObservableObject {
             }
         } else {
             do {
-                try persistNow()
+                try requireReadableConfig()
+                try persistNow(switchingLocation: true)
                 showToast("配置已保存到 \(ConfigLocation.displayName)，之后会实时同步")
             } catch {
                 ConfigLocation.restore(snapshot)
@@ -668,46 +623,94 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func applyLoadedConfiguration(_ loaded: AppConfiguration) {
+    private func applyLoadedConfiguration(_ loaded: AppConfiguration, confirmed: (UUID, String)? = nil,
+                                          refreshKeys: Bool = true) {
+        startupError = nil
         isApplyingRemoteConfig = true
         defer { isApplyingRemoteConfig = false }
 
-        for backend in configuration.backends {
-            stopBackend(backend.id)
-        }
-        for (id, work) in editTasks {
-            work.cancel()
-            editTasks[id] = nil
-        }
-        for (id, work) in retryTasks {
-            work.cancel()
-            retryTasks[id] = nil
-        }
-
+        let previous = configuration
         let sanitized = loaded.sanitized()
-        configuration = sanitized
-        selectedID = sanitized.backends.first?.id
-        if let selectedID {
-            selectedIDs = [selectedID]
-            selectionAnchorID = selectedID
-        } else {
-            selectedIDs = []
-            selectionAnchorID = nil
+        var retained = Set<UUID>()
+        for backend in previous.backends {
+            let updated = sanitized.backend(id: backend.id)
+            // A credential rotation changes the config ID. Match the existing forwarding
+            // socket by its exact SSH parameters and move its callbacks, not its health result.
+            if updated == nil, backend.transport == .ssh,
+               let tunnel = tunnels[backend.id], tunnel.isRunning,
+               let replacement = sanitized.backends.first(where: {
+                   $0.enabled && $0.isReady && previous.backend(id: $0.id) == nil && $0.hasSameTunnel(as: backend)
+               }) {
+                tunnels[backend.id] = nil
+                cancelCheck(backend.id)
+                cancelRetry(backend.id)
+                retryAttempts[backend.id] = nil
+                attach(tunnel, to: replacement.id)
+                retained.insert(replacement.id)
+            } else if updated?.enabled != true || updated?.hasSameTunnel(as: backend) != true {
+                stopBackend(backend.id)
+            } else if updated?.hasSameConnection(as: backend) != true {
+                cancelCheck(backend.id)
+            }
         }
-
+        configuration = sanitized
+        let ids = Set(sanitized.backends.map(\.id))
+        legacyKeys.formIntersection(ids)
+        let oldKeys = apiKeys
+        keyAccess = keyAccess.filter { ids.contains($0.key) }
+        readTokens = readTokens.filter { ids.contains($0.key) }
+        pendingKeyChecks = pendingKeyChecks.filter { ids.contains($0.key) }
+        var lookups: [Backend] = []
         var newRuntimes: [UUID: BackendRuntime] = [:]
         var newKeys: [UUID: String] = [:]
         for backend in sanitized.backends {
-            newRuntimes[backend.id] = BackendRuntime()
-            if let key = KeychainStore.read(account: backend.id.uuidString) {
-                newKeys[backend.id] = key
+            if let old = previous.backend(id: backend.id), old.hasSameConnection(as: backend) {
+                newRuntimes[backend.id] = runtime(for: backend.id)
+            } else {
+                newRuntimes[backend.id] = BackendRuntime()
+            }
+            let id = backend.id
+            let sameDestination = previous.backend(id: id)?.hasSameDestination(as: backend) == true
+            if let confirmed, confirmed.0 == id {
+                if credentialOrigins[id] == nil { credentialOrigins[id] = backend }
+                readTokens[id] = nil
+                pendingKeyChecks[id] = nil
+                keyAccess[id] = .ready
+                if !confirmed.1.isEmpty { newKeys[id] = confirmed.1 }
+                if oldKeys[id] != confirmed.1 { legacyKeys.remove(id) }
+            } else if sameDestination {
+                newKeys[id] = oldKeys[id]
+                if refreshKeys && keyAccess[id] != .authorizing && keyAccess[id] != .migrating {
+                    if checkTokens[id] != nil { pendingKeyChecks[id] = testingIDs.contains(id) }
+                    if keyAccess[id] != .ready && backend.enabled { pendingKeyChecks[id] = false }
+                    cancelCheck(id)
+                    lookups.append(backend)
+                }
+            } else {
+                legacyKeys.remove(id)
+                pendingKeyChecks[id] = nil
+                lookups.append(backend)
             }
         }
         runtimes = newRuntimes
         apiKeys = newKeys
+        for backend in lookups { readKey(for: backend) }
 
         for backend in sanitized.backends where backend.enabled {
-            startBackend(backend.id)
+            if retained.contains(backend.id) {
+                mutateRuntime(backend.id) { $0.beginConnection(viaSSH: true) }
+                if tunnels[backend.id]?.isForwarding == true {
+                    mutateRuntime(backend.id) { $0.forwardingReady() }
+                    check(backend, manual: false)
+                }
+            } else if let old = previous.backend(id: backend.id), old.enabled, old.hasSameTunnel(as: backend) {
+                if !old.hasSameConnection(as: backend) || oldKeys[backend.id] != newKeys[backend.id] {
+                    cancelCheck(backend.id)
+                    check(backend, manual: false)
+                }
+            } else {
+                startBackend(backend.id)
+            }
         }
     }
 
@@ -720,7 +723,7 @@ final class AppModel: ObservableObject {
     }
 
     private func pollConfigFile() {
-        guard !isShuttingDown, saveTask == nil, !isApplyingRemoteConfig else { return }
+        guard !isShuttingDown, !isApplyingRemoteConfig else { return }
         let known = lastKnownConfigData
         DispatchQueue.global(qos: .utility).async {
             guard let data = ConfigurationStore.currentData(),
@@ -729,7 +732,7 @@ final class AppModel: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self,
                       !self.isShuttingDown,
-                      self.saveTask == nil,
+                      self.lastKnownConfigData == known, ConfigurationStore.currentData() == data,
                       !self.isApplyingRemoteConfig,
                       data != self.lastKnownConfigData else { return }
                 self.applyLoadedConfiguration(decoded)
@@ -739,7 +742,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func persistNow(summaryOverride: String? = nil) throws {
+    private func persistNow(switchingLocation: Bool = false) throws {
         let sanitized = configuration.sanitized()
         configuration = sanitized
 
@@ -750,8 +753,8 @@ final class AppModel: ObservableObject {
             return
         }
 
-        let summary = summaryOverride ?? ConfigurationDiff.summary(from: previousConfiguration, to: sanitized)
-        let data = try ConfigurationStore.save(sanitized)
+        let summary = ConfigurationDiff.summary(from: previousConfiguration, to: sanitized)
+        let data = try ConfigurationStore.save(sanitized, condition: .unchanged(switchingLocation ? previousData : lastKnownConfigData))
         backups = ConfigBackupStore.add(configuration: sanitized, summary: summary)
         lastKnownConfigData = data
     }
@@ -774,14 +777,7 @@ final class AppModel: ObservableObject {
 
     func restoreBackup(_ backup: ConfigBackup) {
         do {
-            try persistNow()
-        } catch {
-            showToast("保存当前配置失败：\(error.localizedDescription)")
-            return
-        }
-        applyLoadedConfiguration(backup.configuration)
-        do {
-            try persistNow(summaryOverride: "恢复到 \(backupTimeText(backup.createdAt)) 的配置")
+            try commit(backup.configuration.sanitized(), summary: "恢复到 \(backupTimeText(backup.createdAt)) 的配置")
             showToast("已恢复到 \(backupTimeText(backup.createdAt)) 的配置")
         } catch {
             showToast("恢复保存失败：\(error.localizedDescription)")
@@ -795,16 +791,10 @@ final class AppModel: ObservableObject {
         return formatter
     }()
 
-    private func flushKeys() {
-        for (id, value) in apiKeys {
-            keySaveTasks[id]?.cancel()
-            KeychainStore.write(value, account: id.uuidString)
-        }
-    }
-
     // MARK: - Tunnel lifecycle
 
-    private var guardianPath: String {
+    var guardianPath: String {
+        if let guardianOverride { return guardianOverride }
         if let path = Bundle.main.path(forResource: "guardian", ofType: "sh") { return path }
         return URL(fileURLWithPath: CommandLine.arguments[0])
             .deletingLastPathComponent()
@@ -829,14 +819,12 @@ final class AppModel: ObservableObject {
         }
 
         if backend.transport == .direct {
-            mutateRuntime(id) { if $0.state != .connected { $0.state = .connecting } }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                guard let self, let current = self.configuration.backend(id: id), current.enabled else { return }
-                self.check(current, manual: false)
-            }
+            mutateRuntime(id) { if $0.state == .off { $0.beginConnection(viaSSH: false) } }
+            check(validated, manual: false)
             return
         }
 
+        if let port = validated.localPort, releasingPorts.contains(port) { return }
         if let existing = tunnels[id] {
             if existing.isRunning { return }
             tunnels[id] = nil
@@ -845,7 +833,7 @@ final class AppModel: ObservableObject {
         }
 
         if tunnels.values.contains(where: { $0.backend.localPort == validated.localPort && $0.isRunning }) {
-            mutateRuntime(id) { $0.errorMessage = "该端口正在用于另一个 FreeAPI 隧道" }
+            mutateRuntime(id) { $0.recordStartFailure("该端口正在用于另一个 FreeAPI 隧道", local: true) }
             scheduleRetry(id)
             return
         }
@@ -854,46 +842,52 @@ final class AppModel: ObservableObject {
             ownerPID: ProcessInfo.processInfo.processIdentifier,
             guardianPath: guardianPath
         )
-        controller.onLog = { [weak self] text in self?.appendLog(id: id, text: text) }
-        controller.onExit = { [weak self, weak controller] status in
-            guard let self, let controller, self.tunnels[id] === controller else { return }
-            self.handleTunnelExit(id: id, status: status)
-        }
-        tunnels[id] = controller
+        attach(controller, to: id)
         mutateRuntime(id) { runtime in
-            runtime.state = .connecting
-            runtime.errorMessage = nil
-            runtime.consecutiveFailures = 0
+            runtime.beginConnection(viaSSH: true)
+            runtime.log = ""
         }
         do {
             try controller.start()
             cancelRetry(id)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                guard let self, let current = self.configuration.backend(id: id), current.enabled else { return }
-                self.check(current, manual: false)
-            }
         } catch {
             tunnels[id] = nil
             mutateRuntime(id) { runtime in
-                runtime.state = .error
-                runtime.errorMessage = error.localizedDescription
+                if case TunnelError.portUnavailable = error {
+                    runtime.recordStartFailure(error.localizedDescription, local: true)
+                } else {
+                    runtime.recordStartFailure(error.localizedDescription, local: false)
+                }
             }
             scheduleRetry(id)
         }
     }
 
+    private func attach(_ controller: TunnelController, to id: UUID) {
+        controller.onLog = { [weak self, weak controller] text in
+            guard let self, let controller, self.tunnels[id] === controller else { return }
+            self.appendLog(id: id, text: text)
+        }
+        controller.onReady = { [weak self, weak controller] in
+            guard let self, let controller, self.tunnels[id] === controller,
+                  let current = self.backend(id: id), current.enabled,
+                  controller.backend.hasSameTunnel(as: current) else { return }
+            self.mutateRuntime(id) { $0.forwardingReady() }
+            self.check(current, manual: false)
+        }
+        controller.onExit = { [weak self, weak controller] status in
+            guard let self, let controller, self.tunnels[id] === controller else { return }
+            self.handleTunnelExit(id: id, status: status)
+        }
+        tunnels[id] = controller
+    }
+
     private func restartBackend(_ id: UUID) {
         guard !isShuttingDown, let backend = configuration.backend(id: id), backend.enabled else { return }
+        retryAttempts[id] = nil
         cancelRetry(id)
-        mutateRuntime(id) { runtime in
-            runtime.state = .connecting
-            runtime.consecutiveFailures = 0
-            runtime.errorMessage = nil
-        }
-        if backend.transport == .direct {
-            check(backend, manual: false)
-            return
-        }
+        cancelCheck(id)
+        mutateRuntime(id) { $0.beginConnection(viaSSH: backend.transport == .ssh) }
         if let tunnel = tunnels[id] {
             tunnels[id] = nil
             tunnel.stop { [weak self] in self?.startBackend(id) }
@@ -903,19 +897,24 @@ final class AppModel: ObservableObject {
     }
 
     private func stopBackend(_ id: UUID) {
+        pendingKeyChecks[id] = nil
         cancelRetry(id)
-        checkTokens[id] = nil
-        checks[id]?.cancel()
-        checks[id] = nil
+        retryAttempts[id] = nil
+        cancelCheck(id)
         if let tunnel = tunnels[id] {
             tunnels[id] = nil
-            tunnel.stop()
+            if let port = tunnel.backend.localPort {
+                releasingPorts.insert(port)
+                tunnel.stop { [weak self] in
+                    guard let self else { return }
+                    self.releasingPorts.remove(port)
+                    if let next = self.backends.first(where: { $0.enabled && $0.transport == .ssh && $0.localPort == port }) {
+                        self.startBackend(next.id)
+                    }
+                }
+            } else { tunnel.stop() }
         }
-        mutateRuntime(id) { runtime in
-            runtime.state = .off
-            runtime.errorMessage = nil
-            runtime.consecutiveFailures = 0
-        }
+        runtimes[id] = BackendRuntime()
     }
 
     private func handleTunnelExit(id: UUID, status: Int32) {
@@ -923,13 +922,9 @@ final class AppModel: ObservableObject {
               let backend = configuration.backend(id: id),
               backend.enabled else { return }
         tunnels[id] = nil
-        checkTokens[id] = nil
-        checks.removeValue(forKey: id)?.cancel()
-        testingIDs.remove(id)
+        cancelCheck(id)
         mutateRuntime(id) { runtime in
-            runtime.state = .error
-            runtime.errorMessage = "SSH 退出 \(status)"
-            runtime.consecutiveFailures = 0
+            runtime.recordTunnelExit(status: status, log: runtime.log)
         }
         scheduleRetry(id)
     }
@@ -937,11 +932,11 @@ final class AppModel: ObservableObject {
     private func scheduleRetry(_ id: UUID) {
         guard !isShuttingDown,
               let backend = configuration.backend(id: id),
-              backend.enabled else { return }
+              backend.enabled, backend.transport == .ssh else { return }
         cancelRetry(id)
         let attempt = min((retryAttempts[id] ?? 0) + 1, 5)
         retryAttempts[id] = attempt
-        let delay = min(pow(2.0, Double(attempt - 1)), 15)
+        let delay = BackendRuntime.retryDelay(attempt: attempt)
         mutateRuntime(id) { runtime in
             let base = (runtime.errorMessage ?? "连接已断开")
                 .replacingOccurrences(of: #"，\d+ 秒后重试"#, with: "", options: .regularExpression)
@@ -961,38 +956,14 @@ final class AppModel: ObservableObject {
         retryTasks[id] = nil
     }
 
-    private func scheduleRestart(_ id: UUID) {
-        editTasks[id]?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.editTasks[id] = nil
-            self?.restartBackend(id)
-        }
-        editTasks[id] = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
-    }
-
-    private func scheduleCheck(_ id: UUID) {
-        editTasks[id]?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.editTasks[id] = nil
-            guard let self, let backend = self.configuration.backend(id: id), backend.enabled else { return }
-            self.check(backend, manual: false)
-        }
-        editTasks[id] = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: work)
-    }
-
-    private func scheduleSave() {
-        saveTask?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.saveTask = nil
-            self?.saveNow()
-        }
-        saveTask = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
-    }
-
     // MARK: - Health checks
+
+    private func cancelCheck(_ id: UUID) {
+        checkTokens[id] = nil
+        checkLogs[id] = nil
+        checks.removeValue(forKey: id)?.cancel()
+        testingIDs.remove(id)
+    }
 
     private func checkEnabledBackends() {
         guard !isShuttingDown else { return }
@@ -1002,18 +973,24 @@ final class AppModel: ObservableObject {
     }
 
     private func check(_ backend: Backend, manual: Bool) {
-        guard !isShuttingDown else { return }
+        guard !isShuttingDown, backend.enabled, backend.isReady else { return }
         if backend.transport == .ssh {
             guard let tunnel = tunnels[backend.id], tunnel.isRunning, tunnel.isForwarding,
-                  tunnel.backend.localPort == backend.localPort else {
+                  tunnel.backend.hasSameTunnel(as: backend) else {
                 if manual { showToast("SSH 隧道尚未连接") }
                 return
             }
         }
+        if awaitKey(backend, manual: manual) { return }
         if !manual, checkTokens[backend.id] != nil { return }
+        cancelCheck(backend.id)
         if manual { testingIDs.insert(backend.id) }
-        checkTokens[backend.id] = nil
-        checks[backend.id]?.cancel()
+        if backend.enabled, runtime(for: backend.id).state == .off {
+            mutateRuntime(backend.id) { runtime in
+                runtime.beginConnection(viaSSH: backend.transport == .ssh)
+                if backend.transport == .ssh { runtime.forwardingReady() }
+            }
+        }
 
         guard let url = URL(string: backend.healthURL) else {
             if manual {
@@ -1032,60 +1009,54 @@ final class AppModel: ObservableObject {
 
         let token = UUID()
         checkTokens[backend.id] = token
-        let startedAt = Date()
-        let task = session.dataTask(with: request) { [weak self] _, response, error in
+        if backend.transport == .ssh { checkLogs[backend.id] = "" }
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        let task = session.dataTask(with: request) { [weak self] data, response, error in
+            let validList = BackendRuntime.isModelList(data)
             DispatchQueue.main.async {
                 guard let self, self.checkTokens[backend.id] == token else { return }
                 self.checkTokens[backend.id] = nil
+                let log = self.checkLogs.removeValue(forKey: backend.id) ?? ""
                 self.checks[backend.id] = nil
                 if manual { self.testingIDs.remove(backend.id) }
                 let errorCode = (error as? URLError)?.code
-                if errorCode == .cancelled { return }
-
-                let current = self.configuration.backend(id: backend.id) ?? backend
-                let milliseconds = max(1, Int(Date().timeIntervalSince(startedAt) * 1000))
+                guard errorCode != .cancelled, !self.isShuttingDown,
+                      let current = self.backend(id: backend.id), current.hasSameConnection(as: backend) else { return }
+                let milliseconds = max(1, Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000))
+                let viaSSH = current.transport == .ssh
 
                 if let http = response as? HTTPURLResponse, error == nil {
-                    let reachable = [200, 401, 403].contains(http.statusCode)
                     self.mutateRuntime(backend.id) { runtime in
-                        runtime.latency = milliseconds
-                        runtime.httpStatus = http.statusCode
-                        runtime.lastChecked = Date()
-                        runtime.history = Array((runtime.history + [milliseconds]).suffix(20))
-                        runtime.consecutiveFailures = 0
-                        runtime.errorMessage = reachable ? nil : "上游 HTTP \(http.statusCode)"
-                        if current.enabled {
-                            runtime.state = reachable ? .connected : .degraded
-                        } else {
-                            runtime.state = .off
-                        }
+                        runtime.recordHTTP(http.statusCode, latency: milliseconds, viaSSH: viaSSH, validList: validList)
+                        if !current.enabled { runtime.state = .off }
                     }
-                    if current.enabled {
-                        self.retryAttempts[backend.id] = 0
-                    }
+                    if current.enabled { self.retryAttempts[backend.id] = nil }
                     if manual {
                         self.showToast(
-                            reachable
-                                ? "连接正常 · HTTP \(http.statusCode) · \(milliseconds) ms"
-                                : "上游返回 HTTP \(http.statusCode)"
+                            self.runtime(for: backend.id).errorMessage
+                                ?? "连接正常 · HTTP \(http.statusCode) · \(milliseconds) ms"
                         )
                     }
+                } else if viaSSH, errorCode == .cannotConnectToHost,
+                          let port = current.localPort, PortChecker.isAvailable(port) {
+                    let message = "本地端口 \(port) 没有监听，请重新连接"
+                    self.mutateRuntime(backend.id) { $0.recordStartFailure(message, local: true) }
+                    if manual { self.showToast(message) }
                 } else {
-                    let message = errorCode == .timedOut
-                        ? "上游响应慢（/models 超时）"
-                        : (error?.localizedDescription ?? "无法连接")
-                    switch errorCode {
-                    case .cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet,
-                         .cannotFindHost, .dnsLookupFailed:
-                        self.handleCheckFailure(id: backend.id, message: message, enabled: current.enabled, manual: manual)
-                    default:
-                        self.mutateRuntime(backend.id) { runtime in
-                            runtime.state = current.enabled ? .degraded : .off
-                            runtime.errorMessage = message
-                            runtime.lastChecked = Date()
+                    let forwardingFailure = BackendRuntime.forwardingFailure(in: log)
+                    let prohibited = BackendRuntime.forwardingProhibited(in: log)
+                    let message = forwardingFailure ?? (errorCode == .timedOut
+                        ? "/models 检查超时" : (error?.localizedDescription ?? "无法连接"))
+                    self.mutateRuntime(backend.id) { runtime in
+                        runtime.recordFailure(message, viaSSH: viaSSH, upstreamFailure: forwardingFailure != nil && !prohibited)
+                        if prohibited {
+                            runtime.bridgeState = .error
+                            runtime.bridgeText = "转发受限"
+                            runtime.state = .error
                         }
-                        if manual { self.showToast("测试失败：\(message)") }
+                        if !current.enabled { runtime.state = .off }
                     }
+                    if manual { self.showToast("测试失败：\(message)") }
                 }
             }
         }
@@ -1093,21 +1064,10 @@ final class AppModel: ObservableObject {
         task.resume()
     }
 
-    private func handleCheckFailure(id: UUID, message: String, enabled: Bool, manual: Bool) {
-        mutateRuntime(id) { runtime in
-            runtime.lastChecked = Date()
-            runtime.errorMessage = message
-            runtime.consecutiveFailures += 1
-            if enabled {
-                runtime.state = runtime.consecutiveFailures >= 2 ? .error : .degraded
-            } else {
-                runtime.state = .off
-            }
-        }
-        if manual { showToast("测试失败：\(message)") }
-    }
-
     private func appendLog(id: UUID, text: String) {
+        if let active = checkLogs[id] {
+            checkLogs[id] = String((active + text).suffix(4096))
+        }
         mutateRuntime(id) { runtime in
             runtime.log = String((runtime.log + text).suffix(6000))
         }

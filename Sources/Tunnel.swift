@@ -3,11 +3,13 @@ import Darwin
 
 enum TunnelError: LocalizedError {
     case guardianMissing
+    case portUnavailable(Int)
     case failedToStart(String)
 
     var errorDescription: String? {
         switch self {
         case .guardianMissing: return "找不到 guardian.sh，应用包不完整"
+        case .portUnavailable(let port): return "本地端口 \(port) 不可用，请检查占用情况或更换端口"
         case .failedToStart(let message): return "SSH 启动失败：\(message)"
         }
     }
@@ -20,6 +22,7 @@ final class TunnelController {
 
     private var process: Process?
     private var pipe: Pipe?
+    private var logSource: DispatchSourceRead?
     private var readyPipe: Pipe?
     private(set) var isForwarding = false
     private var generation = 0
@@ -27,6 +30,7 @@ final class TunnelController {
     private var stopNotified = false
 
     var onLog: ((String) -> Void)?
+    var onReady: (() -> Void)?
     var onExit: ((Int32) -> Void)?
     var isRunning: Bool { process?.isRunning == true }
 
@@ -46,6 +50,7 @@ final class TunnelController {
         guard FileManager.default.isExecutableFile(atPath: guardianPath) else {
             throw TunnelError.guardianMissing
         }
+        guard PortChecker.isAvailable(localPort) else { throw TunnelError.portUnavailable(localPort) }
 
         generation += 1
         let token = generation
@@ -56,33 +61,9 @@ final class TunnelController {
         let output = Pipe()
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/bin/sh")
-        var arguments = [guardianPath, String(ownerPID)]
-        if !PortChecker.isAvailable(localPort) {
-            guard let executable = Bundle.main.executableURL else {
-                throw TunnelError.failedToStart("找不到 FreeAPI 端口接管程序")
-            }
-            arguments += ["--claim-port", String(localPort), executable.path]
-        }
-        child.arguments = arguments + [
-            "/usr/bin/ssh", "-NT",
-            "-o", "RemoteCommand=none",
-            "-o", "RequestTTY=no",
-            "-o", "BatchMode=yes",
-            "-o", "ExitOnForwardFailure=yes",
-            "-o", "PermitLocalCommand=yes",
-            "-o", "LocalCommand=printf 1",
-            "-o", "ServerAliveInterval=10",
-            "-o", "ServerAliveCountMax=9",
-            "-o", "ConnectTimeout=10",
-            "-o", "ConnectionAttempts=1",
-            "-o", "ControlMaster=no",
-            "-o", "ControlPath=none",
-            "-o", "ForwardAgent=no",
-            "-o", "ForwardX11=no",
-            "-o", "StrictHostKeyChecking=yes",
-            "-L", backend.forwardingArgument,
-            backend.sshTarget
-        ]
+        let options = Backend.sshOptions + ["PermitLocalCommand=yes", "LocalCommand=printf 1"]
+        child.arguments = [guardianPath, String(ownerPID), "/usr/bin/ssh", "-NT"]
+            + options.flatMap { ["-o", $0] } + ["-L", backend.forwardingArgument, backend.sshTarget]
         child.standardInput = FileHandle.nullDevice
         let ready = Pipe()
         child.standardOutput = ready
@@ -94,16 +75,26 @@ final class TunnelController {
             handle.readabilityHandler = nil
             guard data.first == 0x31 else { return }
             DispatchQueue.main.async {
-                guard let self, self.generation == token else { return }
+                guard let self, self.generation == token, self.isRunning else { return }
                 self.isForwarding = true
+                self.onReady?()
             }
         }
 
-        output.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            DispatchQueue.main.async { self?.onLog?(text) }
+        // Serialize log reads and exit handling so a fast SSH failure retains its last diagnostic.
+        let fd = output.fileHandleForReading.fileDescriptor
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1 else {
+            ready.fileHandleForReading.readabilityHandler = nil
+            throw TunnelError.failedToStart("无法读取 SSH 诊断信息")
         }
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
+        source.setEventHandler { [weak self] in
+            guard let self, self.generation == token else { return }
+            self.readLog()
+        }
+        source.setCancelHandler { try? output.fileHandleForReading.close() }
+        logSource = source
+        source.resume()
 
         child.terminationHandler = { [weak self] process in
             let status = process.terminationStatus
@@ -112,7 +103,9 @@ final class TunnelController {
                 self.isForwarding = false
                 self.readyPipe?.fileHandleForReading.readabilityHandler = nil
                 self.readyPipe = nil
-                self.pipe?.fileHandleForReading.readabilityHandler = nil
+                self.readLog()
+                self.logSource?.cancel()
+                self.logSource = nil
                 self.process = nil
                 self.pipe = nil
                 self.onExit?(status)
@@ -123,7 +116,8 @@ final class TunnelController {
             try child.run()
         } catch {
             ready.fileHandleForReading.readabilityHandler = nil
-            output.fileHandleForReading.readabilityHandler = nil
+            source.cancel()
+            logSource = nil
             throw TunnelError.failedToStart(error.localizedDescription)
         }
         process = child
@@ -131,13 +125,25 @@ final class TunnelController {
         readyPipe = ready
     }
 
+    private func readLog() {
+        guard logSource?.isCancelled == false, let fd = pipe?.fileHandleForReading.fileDescriptor else { return }
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        for _ in 0..<8 {
+            let count = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress!, $0.count) }
+            if count == 0 { logSource?.cancel() }
+            guard count > 0 else { return }
+            onLog?(String(decoding: buffer.prefix(count), as: UTF8.self))
+        }
+    }
+
     func stop(completion: (() -> Void)? = nil) {
         generation += 1
         isForwarding = false
         readyPipe?.fileHandleForReading.readabilityHandler = nil
         readyPipe = nil
-        pipe?.fileHandleForReading.readabilityHandler = nil
-        guard let child = process else {
+        logSource?.cancel()
+        logSource = nil
+        guard let child = process, child.isRunning else {
             notifyStopped(completion)
             return
         }
@@ -147,11 +153,12 @@ final class TunnelController {
         }
         child.terminate()
 
-        DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { [weak self] in
+        // The app removes this controller before stopping it. Keep it alive until completion is guaranteed.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { [self] in
             if child.isRunning {
                 kill(child.processIdentifier, SIGKILL)
             }
-            self?.notifyStopped(completion)
+            notifyStopped(completion)
         }
     }
 

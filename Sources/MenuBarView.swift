@@ -2,220 +2,185 @@ import SwiftUI
 
 struct MenuBarView: View {
     @ObservedObject var model: AppModel
+    @ObservedObject var webDAV: WebDAVMonitor
     let close: () -> Void
     let quit: () -> Void
 
-    static let width: CGFloat = 372
+    static let width: CGFloat = 416
+    private static let rowHeight: CGFloat = 80
 
     static func preferredHeight(rowCount: Int) -> CGFloat {
-        let rows = min(max(rowCount, 1), 6)
-        return 166 + CGFloat(rows) * 47
+        104 + CGFloat(min(max(rowCount, 1), 6)) * rowHeight
     }
 
     var body: some View {
+        let count = model.backends.count + (webDAV.available ? 1 : 0)
         VStack(spacing: 0) {
-            header
-            summary
-            backendList
-            footer
+            HStack(spacing: 8) {
+                Image(systemName: "link").foregroundStyle(Color.accent)
+                Text("FreeAPI").font(Typography.wordmark(16))
+                Spacer()
+                Text(MappingSummary(model: model, webDAV: webDAV).caption)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color.ink2)
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 46)
+
+            if count == 0 {
+                Text("打开主窗口添加第一条 API 映射")
+                    .font(.system(size: 12)).foregroundStyle(Color.ink2)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(model.backends) { backend in
+                            row(backend)
+                        }
+                        if webDAV.available { row(nil) }
+                    }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .background(Color.surface)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    close()
+                    model.openMainWindow()
+                } label: {
+                    Label("打开主窗口", systemImage: "macwindow")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(SecondaryButtonStyle())
+
+                Button(action: quit) { Image(systemName: "power") }
+                    .buttonStyle(IconButtonStyle())
+                    .accessibilityLabel("退出 FreeAPI")
+                    .help("退出 FreeAPI 并关闭它建立的 SSH 隧道")
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 58)
         }
-        .padding(12)
-        .frame(width: Self.width, height: Self.preferredHeight(rowCount: model.backends.count), alignment: .top)
+        .frame(width: Self.width, height: Self.preferredHeight(rowCount: count))
+        .foregroundStyle(Color.ink)
         .background(Color.canvas)
         .overlay(alignment: .bottom) {
             ToastOverlay(text: model.toast)
-                .padding(.bottom, 4)
+                .padding(.horizontal, 12)
+                .allowsHitTesting(false)
         }
         .animation(.easeInOut(duration: 0.2), value: model.toast)
     }
 
-    private var allOn: Bool {
-        !model.backends.isEmpty && model.backends.allSatisfy(\.enabled)
-    }
-
-    private var header: some View {
-        HStack(spacing: 9) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.accent.opacity(0.16))
-                Image(systemName: "link")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Color.accent)
-            }
-            .frame(width: 28, height: 28)
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text("FreeAPI")
-                    .font(Typography.wordmark(14))
-                    .foregroundStyle(Color.ink)
-                Text("本地 API 网关")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(Color.ink3)
-            }
-
-            Spacer()
-
-            Text("全部")
-                .font(.system(size: 9.5))
-                .foregroundStyle(Color.ink3)
-            Toggle("", isOn: Binding(get: { allOn }, set: { model.setAllEnabled($0) }))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .tint(Color.ok)
-        }
-        .padding(.horizontal, 3)
-        .padding(.bottom, 10)
-    }
-
-    private var summary: some View {
-        HStack(spacing: 8) {
-            Text("\(model.connectedCount) / \(model.backends.count) 已连接")
-                .font(.system(size: 9.5))
-                .foregroundStyle(Color.ink3)
-            Spacer()
-            Picker("", selection: Binding(get: { model.mode }, set: { model.setMode($0) })) {
-                Text("并行").tag(RunMode.parallel)
-                Text("单路").tag(RunMode.single)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.mini)
-            .frame(width: 100)
-        }
-        .padding(.horizontal, 3)
-        .padding(.bottom, 9)
-    }
-
-    @ViewBuilder
-    private var backendList: some View {
-        if model.backends.isEmpty {
-            VStack(spacing: 6) {
-                Text("还没有后端")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(Color.ink2)
-                Text("打开主窗口添加第一个地址")
-                    .font(.system(size: 10))
-                    .foregroundStyle(Color.ink3)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 26)
-        } else {
-            ScrollView {
-                VStack(spacing: 1) {
-                    ForEach(model.backends) { backend in
-                        row(backend)
-                    }
-                }
-            }
-            .scrollIndicators(.hidden)
-        }
-    }
-
-    private func row(_ backend: Backend) -> some View {
-        let state = model.state(for: backend)
-        let selected = model.selectedID == backend.id
-
-        return HStack(spacing: 8) {
-            Button {
-                model.select(backend.id)
-            } label: {
-                HStack(spacing: 8) {
-                    StatusDot(state: state, size: 7)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(backend.name)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(Color.ink)
-                            .lineLimit(1)
-                        HStack(spacing: 5) {
-                            TagPill(transport: backend.transport)
-                            Text(backend.localAddress)
-                                .font(.system(size: 9, design: .monospaced))
-                                .foregroundStyle(Color.ink3)
-                                .lineLimit(1)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            Text(model.latencyText(for: backend))
-                .font(.system(size: 9.5, design: .monospaced))
-                .foregroundStyle(latencyColor(state))
-                .frame(width: 44, alignment: .trailing)
-
-            Button {
-                Clipboard.copy(backend.endpoint)
-                model.showToast("已复制 \(backend.name) 的地址")
-            } label: {
-                Image(systemName: "doc.on.doc")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color.ink3)
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            Toggle("", isOn: Binding(
-                get: { model.backend(id: backend.id)?.enabled ?? backend.enabled },
-                set: { model.setEnabled($0, for: backend.id) }
-            ))
-            .labelsHidden()
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .tint(Color.ok)
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 10)
-        .background {
-            if selected {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.selectionFill)
-            }
-        }
-        .overlay {
-            if selected {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.glassStroke, lineWidth: 0.8)
-            }
-        }
-    }
-
-    private var footer: some View {
-        VStack(spacing: 10) {
-            Rectangle()
-                .fill(Color.hairline)
-                .frame(height: 1)
-            HStack(spacing: 7) {
+    private func row(_ backend: Backend?) -> some View {
+        let name = backend?.name ?? "Google Drive WebDAV"
+        let address = backend?.endpoint ?? webDAV.endpoint
+        let enabled = backend?.enabled ?? true
+        let checking = backend.map { model.isTesting($0.id) } ?? webDAV.checking
+        let runtime = backend.map { model.runtime(for: $0.id) } ?? webDAV.runtime
+        let state = backend.map { model.state(for: $0) } ?? runtime.state
+        let title = backend == nil ? "查看 WebDAV 状态" : "编辑 \(name)"
+        let checkTitle = backend == nil ? "检查 WebDAV 和 Google Drive" : "检查 \(name)"
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
                 Button {
-                    model.openMainWindow(select: model.selectedID)
                     close()
+                    model.openMainWindow(select: backend?.id)
                 } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: "macwindow")
-                        Text("打开主窗口")
+                        StatusDot(state: state, size: 7).frame(width: 13, height: 13)
+                        Text(verbatim: name)
+                            .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+                        Image(systemName: backend == nil ? "arrow.up.right" : "pencil")
+                            .font(.system(size: 10)).foregroundStyle(Color.ink2)
+                        Spacer(minLength: 0)
+                        Text(backend?.transport.shortLabel ?? "系统托管")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color.ink2)
+                            .fixedSize()
                     }
-                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(SecondaryButtonStyle())
+                .buttonStyle(.plain).help(title).accessibilityLabel(title)
 
-                Button(action: quit) {
-                    Image(systemName: "power")
+                Button {
+                    Clipboard.copy(address)
+                    model.showToast("已复制 \(name) 的地址")
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc.on.doc").frame(width: 13)
+                        Text(verbatim: address).lineLimit(1).truncationMode(.middle)
+                    }
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(Color.accent)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(IconButtonStyle())
+                .buttonStyle(.plain)
+                .help("复制地址 \(address)")
+                .accessibilityLabel("复制 \(name) 的地址 \(address)")
+
+                TimelineView(.periodic(from: .now, by: 5)) { _ in
+                    let detail = statusText(backend, runtime: runtime, state: state)
+                    Text(verbatim: detail)
+                        .font(.system(size: 11)).monospacedDigit()
+                        .foregroundStyle(state == .off ? Color.ink2 : state.statusInk)
+                        .lineLimit(1).help(detail)
+                }
+                .padding(.leading, 19)
             }
+
+            Button {
+                if let backend { model.testConnection(backend.id) }
+                else { webDAV.probe() }
+            } label: {
+                if checking {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                }
+            }
+            .buttonStyle(IconButtonStyle())
+            .disabled(!enabled || checking)
+            .opacity(enabled ? 1 : 0.45)
+            .help(enabled ? checkTitle : "启用后可检查连接")
+            .accessibilityLabel(checkTitle)
+
+            Group {
+                if let backend {
+                    Toggle("\(name) 开关", isOn: Binding(
+                        get: { model.backend(id: backend.id)?.enabled ?? false },
+                        set: { model.setEnabled($0, for: backend.id) }
+                    ))
+                    .labelsHidden().toggleStyle(.switch).controlSize(.small).tint(Color.accent)
+                } else {
+                    Image(systemName: "lock").foregroundStyle(Color.ink2)
+                        .help("rclone 由系统独立运行。FreeAPI 只检查连接。")
+                        .accessibilityLabel("WebDAV 由系统托管")
+                }
+            }
+            .frame(width: 36)
         }
-        .padding(.top, 10)
+        .padding(.horizontal, 15)
+        .frame(height: Self.rowHeight)
+        .overlay(alignment: .top) { Rectangle().fill(Color.border).frame(height: 1) }
     }
 
-    private func latencyColor(_ state: ConnectionState) -> Color {
-        switch state {
-        case .connected: return .ok
-        case .connecting, .degraded: return .warn
-        case .error: return .bad
-        case .off: return .ink3
+    private func statusText(_ backend: Backend?, runtime: BackendRuntime, state: ConnectionState) -> String {
+        if backend?.enabled == false { return "已关闭" }
+        if let backend, let notice = model.keyNotice(backend.id) {
+            if model.needsKeyAuthorization(backend.id) { return "点名称授权 · 选择「始终允许」(Always Allow)" }
+            return notice
         }
+        if let error = runtime.errorMessage { return error }
+        if state == .off { return "未检查" }
+        if state == .connecting { return "正在检查" }
+        if backend == nil {
+            return "本机 \(model.relativeTime(runtime.lastChecked)) · 云端 \(model.relativeTime(webDAV.lastCloudCheck))"
+        }
+        let latency = runtime.latency.map { " · \($0) ms" } ?? ""
+        return "\(state.label)\(latency) · \(model.relativeTime(runtime.lastChecked))"
     }
 }
