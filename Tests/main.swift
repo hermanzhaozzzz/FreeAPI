@@ -375,6 +375,35 @@ check(WebDAVMonitor.ownsListener(listener, pid: 51, port: 18786), "本机进程�
 check(!WebDAVMonitor.ownsListener(listener, pid: 56, port: 18786) &&
       !WebDAVMonitor.ownsListener(listener + "tcp4 0 0 *.18786 *.* LISTEN 0 0 0 0 51\n", pid: 51, port: 18786),
       "端口归属不明时不得发送凭据")
+let namedListener = listener.replacingOccurrences(of: " 51 0\n", with: " rclone:51 0\n")
+let lsofListener = "p51\nf9\ntIPv4\nn127.0.0.1:18786\n"
+check(WebDAVMonitor.ownsListener(namedListener, pid: 51, port: 18786), "识别 macOS 27 的 rclone:PID")
+check(!WebDAVMonitor.ownsListener(namedListener, pid: 52, port: 18786) &&
+      !WebDAVMonitor.ownsListener(namedListener.replacingOccurrences(of: "rclone:", with: "other:"),
+                                 pid: 51, port: 18786), "进程名和 PID 必须同时匹配")
+let emptyTables: [(Int32, String)?] = [nil, (0, ""), (0, " \n"), (1, "")]
+check(emptyTables.allSatisfy { table in
+    WebDAVMonitor.verifyListener(table, pid: 51, port: 18786) { lsofListener }
+}, "netstat 无输出时用 lsof 验证监听")
+var fallbackCalls = 0
+func verifyTable(_ table: (Int32, String)) -> Bool {
+    WebDAVMonitor.verifyListener(table, pid: 51, port: 18786) {
+        fallbackCalls += 1
+        return lsofListener
+    }
+}
+check(verifyTable((0, listener)) && verifyTable((0, namedListener)), "两种 netstat 表格均可直接验证")
+check(!verifyTable((1, listener)) && !verifyTable((0, "No matching sockets")) &&
+      !verifyTable((0, listener + "tcp4 0 0 *.18786 *.* LISTEN\n")) &&
+      !verifyTable((0, listener + "tcp4 0 0 127.0.0.1.18786 *.* LISTEN\n")),
+      "命令失败且有输出、记录冲突或不完整时拒绝认证")
+check(fallbackCalls == 0, "有 netstat 输出时不运行 lsof")
+for badListing in ["", "p51\n", "p51\nf9\ntIPv4\nn*:18786\n", "p52\nf9\ntIPv4\nn127.0.0.1:18786\n",
+                   "p51\nf9\ntIPv6\nn[::1]:18786\n", "p51\nf9\ntIPv4\nn127.0.0.1:18787\n",
+                   lsofListener + "p52\nf8\ntIPv4\nn*:18786\n"] {
+    check(!WebDAVMonitor.verifyListener(nil, pid: 51, port: 18786) { badListing },
+          "拒绝不匹配或不完整的 lsof 结果")
+}
 let davXML = """
 <D:multistatus xmlns:D="DAV:"><D:response><D:href>/</D:href>
 <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>

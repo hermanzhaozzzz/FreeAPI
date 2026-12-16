@@ -176,16 +176,31 @@ final class WebDAVMonitor: ObservableObject {
         return nil
     }
 
+    static func verifyListener(_ sockets: (code: Int32, output: String)?, pid: Int32, port: Int,
+                               fallback: () -> String?) -> Bool {
+        guard pid > 1 else { return false }
+        // netstat can exit successfully with an empty TCP table. Never override a conflicting table.
+        if let sockets, !sockets.output.allSatisfy(\.isWhitespace) {
+            return sockets.code == 0 && ownsListener(sockets.output, pid: pid, port: port)
+        }
+        // lsof -Fpftn must report a single descriptor for the expected IPv4 listener.
+        guard let fields = fallback()?.split(whereSeparator: \.isNewline), fields.count == 4,
+              fields[0] == "p\(pid)", fields[1].first == "f",
+              let descriptor = Int32(fields[1].dropFirst()), descriptor >= 0 else { return false }
+        return fields[2] == "tIPv4" && fields[3] == "n127.0.0.1:\(port)"
+    }
+
     static func ownsListener(_ listing: String, pid: Int32, port: Int) -> Bool {
-        // macOS netstat -anv -p tcp lists the owning PID after the two high-water marks.
-        // Avoid lsof here: an unrelated, unreachable filesystem can block it indefinitely.
+        guard pid > 1 else { return false }
         var found = false
         for line in listing.split(whereSeparator: \.isNewline) {
             let fields = line.split(whereSeparator: \.isWhitespace)
-            guard fields.count > 10, fields[5] == "LISTEN" else { continue }
+            guard fields.count > 5, fields[5] == "LISTEN" else { continue }
             if fields[3] == "*.\(port)" || fields[3] == "0.0.0.0.\(port)" { return false }
             if fields[3] == "127.0.0.1.\(port)" {
-                guard fields[0] == "tcp4", Int32(fields[10]) == pid, pid > 1 else { return false }
+                // macOS 15 reports the PID alone. macOS 27 also includes the process name.
+                guard fields[0] == "tcp4", fields.count > 10,
+                      fields[10] == String(pid) || fields[10] == "rclone:\(pid)" else { return false }
                 found = true
             }
         }
@@ -238,9 +253,14 @@ final class WebDAVMonitor: ObservableObject {
         var path = [CChar](repeating: 0, count: 4096)
         guard proc_pidpath(pid, &path, UInt32(path.count)) > 0,
               String(cString: path) == executable.path else { return localFailure("无法确认 rclone 的身份") }
-        guard let sockets = run("/usr/sbin/netstat", ["-anv", "-p", "tcp"]),
-              sockets.code == 0, ownsListener(sockets.output, pid: pid, port: port),
-              !Task.isCancelled else { return localFailure("未确认 rclone 监听端口 \(port)") }
+        let sockets = run("/usr/sbin/netstat", ["-anv", "-p", "tcp"])
+        let listening = verifyListener(sockets, pid: pid, port: port) {
+            // Avoid blocking filesystem calls and include other owners of this port in the result.
+            let args = ["-b", "-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-Fpftn"]
+            guard !Task.isCancelled, let result = run("/usr/sbin/lsof", args), result.code == 0 else { return nil }
+            return result.output
+        }
+        guard listening, !Task.isCancelled else { return localFailure("未确认 rclone 监听端口 \(port)") }
         result.localState = .connected
         result.localText = "rclone 已监听"
         await checkWebDAV(&result)
